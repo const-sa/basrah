@@ -97,6 +97,7 @@ class SystemUpdater
 
         $from = $this->current()['commit'] ?? null;
         $log = [];
+        $this->run('rm -f .git/index.lock');
 
         if ($dirty = $this->dirty()) {
             $log[] = "تعديلات محلية طُرحت لصالح نسخة GitHub:\n".implode("\n", $dirty);
