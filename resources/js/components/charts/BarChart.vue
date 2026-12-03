@@ -9,9 +9,12 @@ const props = withDefaults(
         color: string;
         highlight?: number | null;
         height?: number;
+        format?: (n: number) => string;
     }>(),
     { highlight: null, height: 200 },
 );
+
+const fmt = (n: number) => (props.format ? props.format(n) : String(n));
 
 const W = 620;
 const PAD = { t: 18, b: 24, s: 8 };
@@ -54,7 +57,7 @@ const hover = ref<number | null>(null);
                 font-size="12"
                 font-weight="800"
             >
-                {{ v }}
+                {{ fmt(v) }}
             </text>
             <text
                 :x="cx(i)"

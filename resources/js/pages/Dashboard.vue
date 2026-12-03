@@ -10,7 +10,6 @@ import {
     AlertTriangle,
     ArrowLeftRight,
     Banknote,
-    Building2,
     CalendarCheck,
     CalendarClock,
     CalendarDays,
@@ -18,8 +17,12 @@ import {
     CalendarRange,
     CalendarX,
     CircleCheck,
+    ClipboardList,
     Coins,
+    FileSignature,
+    FileText,
     Flag,
+    Hammer,
     HandCoins,
     Hourglass,
     Info,
@@ -27,13 +30,20 @@ import {
     Phone,
     PiggyBank,
     Receipt,
+    ShoppingCart,
+    SlidersHorizontal,
     TrendingDown,
     TrendingUp,
+    Undo2,
     UserPlus,
     Users,
     Wallet,
+    Wrench,
 } from 'lucide-vue-next';
 import { computed, ref, type Component } from 'vue';
+
+type BookingActivity = 'halls' | 'chalets';
+type Activity = BookingActivity | 'pools';
 
 interface TodayRow {
     id: number;
@@ -48,9 +58,27 @@ interface TodayRow {
     remaining: number;
 }
 
+interface WeekRow {
+    label: string;
+    date: string;
+    value: number;
+}
+
+interface MonthRow {
+    label: string;
+    value: number;
+}
+
+interface Finance {
+    revenue: number;
+    expense: number;
+    profit: number;
+}
+
 const props = defineProps<{
-    halls: { id: number; name: string }[];
-    hallId: number | null;
+    filter: { halls: { id: number; name: string }[] | null; chalets: { id: number; name: string }[] | null; pools: boolean };
+    activity: Activity | null;
+    unitId: number | null;
     dates: { today: string; yesterday: string; tomorrow: string };
     canSee: { bookings: boolean; totals: boolean; pos: boolean; accounting: boolean; hr: boolean };
     counts: {
@@ -72,12 +100,31 @@ const props = defineProps<{
         kept_from_cancelled: number;
     } | null;
     charts: {
-        weekly: { label: string; date: string; value: number }[];
-        monthly: { metric: 'collected' | 'bookings'; rows: { label: string; value: number }[] };
-        split: { by: 'hall' | 'event_type'; segments: { label: string; value: number; color: string | null }[] };
+        weekly: WeekRow[];
+        monthly: { metric: 'collected' | 'bookings'; rows: MonthRow[] };
+        split: { by: 'unit' | 'event_type' | 'status'; segments: { label: string; value: number; color: string | null }[] };
+    } | null;
+    pools: {
+        department_id: number;
+        canSee: { sales: boolean; contracts: boolean; finance: boolean };
+        sales: {
+            today_total: number;
+            today_count: number;
+            month_net: number;
+            month_profit: number;
+            month_returns: number;
+            receivable: number;
+        } | null;
+        contracts: { open: number; value: number; paid: number; remaining: number; awaiting_handover: number; maintenance: number } | null;
+        charts: {
+            monthly: MonthRow[] | null;
+            weekly: WeekRow[] | null;
+            contracts: { key: string; label: string; value: number }[] | null;
+        };
+        finance: Finance | null;
     } | null;
     today: TodayRow[];
-    finance: { revenue: number; expense: number; profit: number } | null;
+    finance: Finance | null;
     pos: { today_total: number; today_count: number; month_total: number; month_profit: number; low_stock: number } | null;
     profitability: { name: string; revenue: number; expense: number; profit: number }[];
     hr: { employees: number; expiring_docs: number; monthly_cost: number } | null;
@@ -90,27 +137,87 @@ const { can, canActivity } = usePermissions();
 
 const money = (n: number) => new Intl.NumberFormat('ar-SA-u-nu-latn', { maximumFractionDigits: 0 }).format(n ?? 0);
 
-// ── Hall filter ──────────────────────────────────────────
-const selectedHall = ref<number | null>(props.hallId);
+/* What differs between the two booking activities: screens, wording, permission prefix. */
+const BOOKING: Record<
+    BookingActivity,
+    {
+        label: string;
+        all: string;
+        perm: string;
+        bookings: string;
+        calendar: string;
+        clients: string;
+        calendarLabel: string;
+        clientsLabel: string;
+        unitWord: string;
+        weekLabel: string;
+    }
+> = {
+    halls: {
+        label: 'القاعات',
+        all: 'كل القاعات',
+        perm: 'hall',
+        bookings: '/admin/bookings/halls',
+        calendar: '/admin/calendar/halls',
+        clients: '/admin/halls/clients',
+        calendarLabel: 'تقويم القاعات',
+        clientsLabel: 'عملاء القاعات',
+        unitWord: 'القاعة',
+        weekLabel: 'مناسبات هذا الأسبوع',
+    },
+    chalets: {
+        label: 'الشاليهات',
+        all: 'كل الشاليهات',
+        perm: 'chalet',
+        bookings: '/admin/bookings/chalets',
+        calendar: '/admin/calendar/chalets',
+        clients: '/admin/chalets/clients',
+        calendarLabel: 'تقويم الشاليهات',
+        clientsLabel: 'عملاء الشاليهات',
+        unitWord: 'الشاليه',
+        weekLabel: 'حجوزات هذا الأسبوع',
+    },
+};
 
-const pickHall = () =>
-    router.get('/admin', selectedHall.value ? { unit_id: selectedHall.value } : {}, {
-        preserveScroll: true,
-        preserveState: true,
-        replace: true,
-    });
+const booking = computed(() => (props.activity === 'halls' || props.activity === 'chalets' ? BOOKING[props.activity] : null));
 
-const hallName = computed(() => props.halls.find((h) => h.id === props.hallId)?.name ?? 'كل القاعات');
+// ── Filter ───────────────────────────────────────────────
+/* One select over every activity: "halls", "halls:5", "chalets", "chalets:9", "pools". */
+const keyOf = (activity: Activity | null, unitId: number | null) => (activity ? (unitId ? `${activity}:${unitId}` : activity) : '');
 
-/* Links carry the picked hall so the list opens on the same numbers. */
-const withHall = (path: string, params: Record<string, string> = {}) => {
+const selected = ref(keyOf(props.activity, props.unitId));
+
+const optionCount = computed(
+    () =>
+        (props.filter.halls ? props.filter.halls.length + 1 : 0) +
+        (props.filter.chalets ? props.filter.chalets.length + 1 : 0) +
+        (props.filter.pools ? 1 : 0),
+);
+
+const pick = () => {
+    const [activity, unit] = selected.value.split(':');
+    const params: Record<string, string> = { activity };
+    if (unit) params.unit_id = unit;
+
+    router.get('/admin', params, { preserveScroll: true, preserveState: true, replace: true });
+};
+
+const viewName = computed(() => {
+    if (props.activity === 'pools') return 'المسابح';
+    if (!booking.value) return '';
+    const units = props.activity === 'halls' ? props.filter.halls : props.filter.chalets;
+    return units?.find((u) => u.id === props.unitId)?.name ?? booking.value.all;
+});
+
+/* Links carry the picked unit so the list opens on the same numbers. */
+const withUnit = (path: string, params: Record<string, string> = {}) => {
     const q = new URLSearchParams(params);
-    if (props.hallId) q.set('unit_id', String(props.hallId));
+    if (props.unitId) q.set('unit_id', String(props.unitId));
     const s = q.toString();
     return s ? `${path}?${s}` : path;
 };
 
-const bookingsUrl = (params: Record<string, string> = {}) => withHall('/admin/bookings/halls', params);
+const bookingsUrl = (params: Record<string, string> = {}) => withUnit(booking.value?.bookings ?? '/admin', params);
 
 // ── Quick links ──────────────────────────────────────────
 interface Shortcut {
@@ -121,39 +228,75 @@ interface Shortcut {
     glow: string;
 }
 
-const shortcuts = computed<Shortcut[]>(
-    () =>
-        [
-            canActivity('clients', 'view', 'halls') && {
-                label: 'عملاء القاعات',
-                href: '/admin/halls/clients',
+const salesUrl = (params: Record<string, string> = {}) =>
+    `/admin/sales?${new URLSearchParams({ department_id: String(props.pools?.department_id ?? ''), ...params })}`;
+
+const contractsUrl = (params: Record<string, string> = {}) => {
+    const base = can('pool_contracts.view') ? '/admin/pools/contracts' : '/admin/contracts';
+    const q = new URLSearchParams(params).toString();
+    return q ? `${base}?${q}` : base;
+};
+
+const shortcuts = computed<Shortcut[]>(() => {
+    const b = booking.value;
+    const list: (Shortcut | false)[] = [];
+
+    if (b && (props.activity === 'halls' || props.activity === 'chalets')) {
+        list.push(
+            canActivity('clients', 'view', props.activity) && {
+                label: b.clientsLabel,
+                href: b.clients,
                 icon: UserPlus,
                 tile: 'from-blue-500 to-indigo-600',
                 glow: 'bg-blue-100',
             },
-            can('hall_bookings.create') && {
+            can(`${b.perm}_bookings.create`) && {
                 label: 'حجز جديد',
-                href: '/admin/bookings/halls/create',
+                href: `${b.bookings}/create`,
                 icon: CalendarPlus,
                 tile: 'from-emerald-500 to-green-600',
                 glow: 'bg-emerald-100',
             },
-            can('hall_bookings.view') && {
-                label: 'الحجوزات',
-                href: bookingsUrl(),
-                icon: ListChecks,
-                tile: 'from-sky-500 to-cyan-600',
-                glow: 'bg-sky-100',
-            },
-            can('hall_calendar.view') && {
-                label: 'تقويم القاعات',
-                href: withHall('/admin/calendar/halls'),
+            { label: 'الحجوزات', href: bookingsUrl(), icon: ListChecks, tile: 'from-sky-500 to-cyan-600', glow: 'bg-sky-100' },
+            can(`${b.perm}_calendar.view`) && {
+                label: b.calendarLabel,
+                href: withUnit(b.calendar),
                 icon: CalendarRange,
                 tile: 'from-orange-500 to-amber-600',
                 glow: 'bg-orange-100',
             },
-        ].filter(Boolean) as Shortcut[],
-);
+        );
+    }
+
+    if (props.activity === 'pools') {
+        list.push(
+            can('pos.view') && {
+                label: 'شاشة الفواتير',
+                href: '/admin/pos',
+                icon: ShoppingCart,
+                tile: 'from-teal-500 to-cyan-600',
+                glow: 'bg-teal-100',
+            },
+            can('sales.view') && { label: 'المبيعات', href: salesUrl(), icon: Receipt, tile: 'from-blue-500 to-indigo-600', glow: 'bg-blue-100' },
+            canActivity('contracts', 'view', 'pools') && {
+                label: 'عقود المسابح',
+                href: contractsUrl(),
+                icon: FileSignature,
+                tile: 'from-violet-500 to-purple-600',
+                glow: 'bg-violet-100',
+            },
+            can('quotations.view') && {
+                label: 'عروض الأسعار',
+                href: '/admin/quotations',
+                icon: FileText,
+                tile: 'from-orange-500 to-amber-600',
+                glow: 'bg-orange-100',
+            },
+        );
+    }
+
+    return list.filter(Boolean) as Shortcut[];
+});
 
 // ── Stat cards ───────────────────────────────────────────
 interface StatCard {
@@ -245,13 +388,82 @@ const statCards = computed<StatCard[]>(() => {
         );
     }
 
+    const s = props.pools?.sales;
+    const k = props.pools?.contracts;
+    const monthStart = props.dates.today.slice(0, 8) + '01';
+    const day = { from: props.dates.today, to: props.dates.today };
+
+    if (s) {
+        out.push(
+            { label: 'مبيعات اليوم', value: money(s.today_total), icon: ShoppingCart, gradient: 'from-teal-500 to-cyan-700', href: salesUrl(day) },
+            { label: 'فواتير اليوم', value: s.today_count, icon: Receipt, gradient: 'from-sky-500 to-blue-700', href: salesUrl(day) },
+            {
+                label: 'صافي مبيعات الشهر',
+                value: money(s.month_net),
+                icon: Banknote,
+                gradient: 'from-blue-500 to-indigo-700',
+                href: salesUrl({ from: monthStart }),
+            },
+            {
+                label: 'مجمل ربح الشهر',
+                value: money(s.month_profit),
+                icon: TrendingUp,
+                gradient: 'from-emerald-500 to-emerald-700',
+                href: salesUrl({ from: monthStart }),
+            },
+            {
+                label: 'مرتجعات الشهر',
+                value: money(s.month_returns),
+                icon: Undo2,
+                gradient: 'from-rose-500 to-red-700',
+                href: salesUrl({ from: monthStart, type: 'return' }),
+            },
+            {
+                label: 'مستحق على عملاء الفواتير',
+                value: money(s.receivable),
+                icon: Coins,
+                gradient: 'from-orange-500 to-orange-700',
+                href: salesUrl(),
+            },
+        );
+    }
+
+    if (k) {
+        out.push(
+            { label: 'عقود قائمة', value: k.open, icon: FileSignature, gradient: 'from-violet-500 to-purple-700', href: contractsUrl() },
+            {
+                label: 'قيمة العقود القائمة',
+                value: money(k.value),
+                icon: ClipboardList,
+                gradient: 'from-indigo-500 to-violet-700',
+                href: contractsUrl(),
+            },
+            { label: 'المحصل من العقود', value: money(k.paid), icon: Wallet, gradient: 'from-green-500 to-green-700', href: contractsUrl() },
+            {
+                label: 'المتبقي على العقود',
+                value: money(k.remaining),
+                icon: HandCoins,
+                gradient: 'from-amber-400 to-orange-600',
+                href: contractsUrl(),
+            },
+            {
+                label: 'تركيبات بانتظار التسليم',
+                value: k.awaiting_handover,
+                icon: Hammer,
+                gradient: 'from-slate-500 to-slate-700',
+                href: contractsUrl(),
+            },
+            { label: 'عقود صيانة شهرية', value: k.maintenance, icon: Wrench, gradient: 'from-cyan-500 to-sky-700', href: contractsUrl() },
+        );
+    }
+
     return out;
 });
 
 // ── Charts ───────────────────────────────────────────────
 const PALETTE = ['#6366F1', '#10B981', '#F59E0B', '#EC4899', '#0EA5E9', '#8B5CF6', '#EF4444', '#14B8A6'];
 
-// Event types store a Tailwind colour name; map it to the same shade.
+// Event types and statuses store a Tailwind colour name; map it to the same shade.
 const NAMED: Record<string, string> = {
     emerald: '#10B981',
     green: '#22C55E',
@@ -273,37 +485,91 @@ const NAMED: Record<string, string> = {
     gray: '#6B7280',
 };
 
-const splitSegments = computed(() =>
-    (props.charts?.split.segments ?? []).map((s, i) => ({
-        label: s.label,
-        value: s.value,
-        color: s.color?.startsWith('#') ? s.color : (NAMED[s.color ?? ''] ?? PALETTE[i % PALETTE.length]),
-    })),
-);
+const colorOf = (c: string | null | undefined, i: number) => (c?.startsWith('#') ? c : (NAMED[c ?? ''] ?? PALETTE[i % PALETTE.length]));
 
-const splitTotal = computed(() => splitSegments.value.reduce((a, s) => a + s.value, 0));
+const CONTRACT_COLORS: Record<string, string> = { draft: 'slate', sent: 'sky', signed: 'emerald', cancelled: 'red' };
 
-const weekly = computed(() => props.charts?.weekly ?? []);
-const weeklyTotal = computed(() => weekly.value.reduce((a, d) => a + d.value, 0));
-const todayIndex = computed(() => weekly.value.findIndex((d) => d.date === props.dates.today));
+/* The donut: bookings per unit / event type / status, or the pools' contracts per status. */
+const donut = computed(() => {
+    if (props.charts) {
+        const by = props.charts.split.by;
+        return {
+            title:
+                by === 'unit'
+                    ? `توزيع الحجوزات حسب ${booking.value?.unitWord ?? 'الوحدة'}`
+                    : by === 'event_type'
+                      ? 'توزيع الحجوزات حسب نوع المناسبة'
+                      : 'توزيع الحجوزات حسب الحالة',
+            caption: by === 'status' ? 'حجز' : 'حجز قائم',
+            segments: props.charts.split.segments.map((s, i) => ({ label: s.label, value: s.value, color: colorOf(s.color, i) })),
+        };
+    }
+
+    const contracts = props.pools?.charts.contracts;
+    if (contracts) {
+        return {
+            title: 'عقود المسابح حسب الحالة',
+            caption: 'عقد',
+            segments: contracts.map((s, i) => ({ label: s.label, value: s.value, color: colorOf(CONTRACT_COLORS[s.key], i) })),
+        };
+    }
+
+    return null;
+});
+
+const donutTotal = computed(() => donut.value?.segments.reduce((a, s) => a + s.value, 0) ?? 0);
+
+/* The week's bars: bookings per day, or the pools' net sales per day. */
+const week = computed(() => {
+    if (props.charts) return { rows: props.charts.weekly, money: false, title: 'الحجوزات الأسبوعية', totalLabel: booking.value?.weekLabel ?? '' };
+    const rows = props.pools?.charts.weekly;
+    return rows ? { rows, money: true, title: 'مبيعات الأسبوع', totalLabel: 'صافي مبيعات الأسبوع' } : null;
+});
+
+const weekTotal = computed(() => week.value?.rows.reduce((a, d) => a + d.value, 0) ?? 0);
+const todayIndex = computed(() => week.value?.rows.findIndex((d) => d.date === props.dates.today) ?? -1);
 const busiestDay = computed(() => {
-    const top = weekly.value.reduce<{ label: string; value: number } | null>((m, d) => (!m || d.value > m.value ? d : m), null);
+    const top = (week.value?.rows ?? []).reduce<WeekRow | null>((m, d) => (!m || d.value > m.value ? d : m), null);
     return top && top.value > 0 ? top.label : '—';
 });
 
-const monthly = computed(() => props.charts?.monthly);
-const monthlyIsMoney = computed(() => monthly.value?.metric === 'collected');
-const currentMonth = new Date().getMonth();
+/* The year's line: hall money collected, booking counts, or the pools' net sales. */
+const year = computed(() => {
+    if (props.charts) {
+        const isMoney = props.charts.monthly.metric === 'collected';
+        return {
+            rows: props.charts.monthly.rows,
+            money: isMoney,
+            title: isMoney ? 'تطور الإيرادات' : 'تطور الحجوزات',
+            series: isMoney ? 'المحصَّل هذا العام' : 'حجوزات هذا العام',
+            monthLabel: isMoney ? 'محصَّل هذا الشهر' : 'حجوزات هذا الشهر',
+        };
+    }
+    const rows = props.pools?.charts.monthly;
+    return rows ? { rows, money: true, title: 'تطور المبيعات', series: 'صافي مبيعات العام', monthLabel: 'مبيعات هذا الشهر' } : null;
+});
+
+const currentMonth = Number(props.dates.today.slice(5, 7)) - 1;
 const monthChange = computed(() => {
-    const rows = monthly.value?.rows ?? [];
+    const rows = year.value?.rows ?? [];
     const now = rows[currentMonth]?.value ?? 0;
     const prev = currentMonth > 0 ? (rows[currentMonth - 1]?.value ?? 0) : 0;
     return prev ? Math.round(((now - prev) / prev) * 100) : null;
 });
 
+const hasCharts = computed(() => !!(donut.value || week.value || year.value));
+
 // ── Lower sections ───────────────────────────────────────
+const financeSource = computed(() =>
+    props.pools?.finance
+        ? { data: props.pools.finance, title: 'الملخص المالي للمسابح هذا الشهر' }
+        : props.finance
+          ? { data: props.finance, title: 'الملخص المالي للشهر' }
+          : null,
+);
+
 const financeBars = computed(() => {
-    const f = props.finance;
+    const f = financeSource.value?.data;
 
     if (!f) {
         return [];
@@ -344,29 +610,38 @@ const CARD = 'rounded-2xl border border-slate-200/80 bg-white shadow-sm';
 
     <AppLayout :breadcrumbs="breadcrumbs">
         <div class="min-h-full space-y-5 bg-slate-50 p-4 sm:p-6">
-            <!-- Header: title, hall filter, today/tomorrow -->
+            <!-- Header: title, filter, today/tomorrow -->
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <div>
                     <h1 class="text-xl font-extrabold text-slate-900">لوحة التحكم</h1>
-                    <p class="mt-0.5 text-xs font-bold text-slate-500">برنامج إدارة القاعات — {{ hallName }}</p>
+                    <p v-if="viewName" class="mt-0.5 text-xs font-bold text-slate-500">{{ viewName }}</p>
                 </div>
 
-                <label v-if="canSee.bookings && halls.length > 1" class="relative w-full sm:w-72">
-                    <Building2 class="pointer-events-none absolute top-1/2 h-4 w-4 -translate-y-1/2 text-indigo-500 ltr:left-3 rtl:right-3" />
+                <label v-if="optionCount > 1" class="relative w-full sm:w-72">
+                    <SlidersHorizontal class="pointer-events-none absolute top-1/2 h-4 w-4 -translate-y-1/2 text-indigo-500 ltr:left-3 rtl:right-3" />
                     <select
-                        v-model="selectedHall"
-                        @change="pickHall"
+                        v-model="selected"
+                        @change="pick"
                         class="w-full rounded-xl border border-slate-200 bg-white py-2.5 text-sm font-bold text-slate-700 shadow-sm focus:border-indigo-400 focus:ring-indigo-200 ltr:pl-9 rtl:pr-9"
-                        aria-label="القاعة"
+                        aria-label="عرض"
                     >
-                        <option :value="null">كل القاعات</option>
-                        <option v-for="h in halls" :key="h.id" :value="h.id">{{ h.name }}</option>
+                        <optgroup v-if="filter.halls" label="القاعات">
+                            <option value="halls">كل القاعات</option>
+                            <option v-for="u in filter.halls" :key="u.id" :value="`halls:${u.id}`">{{ u.name }}</option>
+                        </optgroup>
+                        <optgroup v-if="filter.chalets" label="الشاليهات">
+                            <option value="chalets">كل الشاليهات</option>
+                            <option v-for="u in filter.chalets" :key="u.id" :value="`chalets:${u.id}`">{{ u.name }}</option>
+                        </optgroup>
+                        <optgroup v-if="filter.pools" label="المسابح">
+                            <option value="pools">المسابح</option>
+                        </optgroup>
                     </select>
                 </label>
 
-                <div v-if="counts" class="flex flex-wrap gap-2">
+                <div v-if="counts && booking" class="flex flex-wrap gap-2">
                     <Link
-                        :href="withHall('/admin/calendar/halls')"
+                        :href="withUnit(booking.calendar)"
                         class="flex items-center gap-2 rounded-xl bg-gradient-to-l from-sky-400 to-blue-600 px-3 py-2 text-sm font-bold text-white shadow-md shadow-blue-200 transition hover:brightness-110"
                     >
                         <span class="grid h-7 w-7 place-items-center rounded-lg bg-white/20"><CalendarCheck class="h-4 w-4" /></span>
@@ -438,51 +713,53 @@ const CARD = 'rounded-2xl border border-slate-200/80 bg-white shadow-sm';
             </div>
 
             <!-- Charts -->
-            <div v-if="charts" class="grid gap-3 lg:grid-cols-3">
-                <!-- Share per hall / event type -->
-                <div :class="CARD" class="p-5">
-                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">
-                        {{ charts.split.by === 'hall' ? 'توزيع الحجوزات حسب القاعة' : 'توزيع الحجوزات حسب نوع المناسبة' }}
-                    </h2>
-                    <DonutChart v-if="splitTotal" :segments="splitSegments" :center-value="splitTotal" center-label="حجز قائم" />
-                    <p v-else class="py-16 text-center text-sm font-medium text-slate-400">لا حجوزات بعد</p>
+            <div v-if="hasCharts" class="grid gap-3 lg:grid-cols-3">
+                <!-- Share -->
+                <div v-if="donut" :class="CARD" class="p-5">
+                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">{{ donut.title }}</h2>
+                    <DonutChart v-if="donutTotal" :segments="donut.segments" :center-value="donutTotal" :center-label="donut.caption" />
+                    <p v-else class="py-16 text-center text-sm font-medium text-slate-400">لا بيانات بعد</p>
                 </div>
 
                 <!-- This week -->
-                <div :class="CARD" class="flex flex-col p-5">
-                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">الحجوزات الأسبوعية</h2>
-                    <BarChart :values="weekly.map((d) => d.value)" :labels="weekly.map((d) => d.label)" color="#6366F1" :highlight="todayIndex" />
+                <div v-if="week" :class="CARD" class="flex flex-col p-5">
+                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">{{ week.title }}</h2>
+                    <BarChart
+                        :values="week.rows.map((d) => d.value)"
+                        :labels="week.rows.map((d) => d.label)"
+                        color="#6366F1"
+                        :highlight="todayIndex"
+                        :format="week.money ? money : undefined"
+                    />
                     <div class="mt-auto grid grid-cols-2 gap-2 pt-4">
                         <div class="rounded-xl bg-slate-50 p-3 text-center">
-                            <div class="text-lg font-extrabold text-indigo-600" dir="ltr">{{ weeklyTotal }}</div>
-                            <div class="text-[11px] font-bold text-slate-500">مناسبات هذا الأسبوع</div>
+                            <div class="text-lg font-extrabold text-indigo-600" dir="ltr">{{ week.money ? money(weekTotal) : weekTotal }}</div>
+                            <div class="text-[11px] font-bold text-slate-500">{{ week.totalLabel }}</div>
                         </div>
                         <div class="rounded-xl bg-slate-50 p-3 text-center">
                             <div class="text-lg font-extrabold text-indigo-600">{{ busiestDay }}</div>
-                            <div class="text-[11px] font-bold text-slate-500">أكثر يوم حجزًا</div>
+                            <div class="text-[11px] font-bold text-slate-500">{{ week.money ? 'أعلى يوم مبيعًا' : 'أكثر يوم حجزًا' }}</div>
                         </div>
                     </div>
                 </div>
 
                 <!-- This year by month -->
-                <div v-if="monthly" :class="CARD" class="flex flex-col p-5">
-                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">
-                        {{ monthlyIsMoney ? 'تطور الإيرادات' : 'تطور الحجوزات' }}
-                    </h2>
+                <div v-if="year" :class="CARD" class="flex flex-col p-5">
+                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">{{ year.title }}</h2>
                     <TrendArea
-                        :values="monthly.rows.map((r) => r.value)"
-                        :labels="monthly.rows.map((r) => r.label)"
+                        :values="year.rows.map((r) => r.value)"
+                        :labels="year.rows.map((r) => r.label)"
                         color="#10B981"
-                        :title="monthlyIsMoney ? 'المحصَّل هذا العام' : 'حجوزات هذا العام'"
-                        :format="monthlyIsMoney ? money : undefined"
+                        :title="year.series"
+                        :format="year.money ? money : undefined"
                         :height="190"
                     />
                     <div class="mt-auto grid grid-cols-2 gap-2 pt-4">
                         <div class="rounded-xl bg-slate-50 p-3 text-center">
                             <div class="text-lg font-extrabold text-emerald-600" dir="ltr">
-                                {{ monthlyIsMoney ? money(monthly.rows[currentMonth]?.value ?? 0) : (monthly.rows[currentMonth]?.value ?? 0) }}
+                                {{ year.money ? money(year.rows[currentMonth]?.value ?? 0) : (year.rows[currentMonth]?.value ?? 0) }}
                             </div>
-                            <div class="text-[11px] font-bold text-slate-500">{{ monthlyIsMoney ? 'محصَّل هذا الشهر' : 'حجوزات هذا الشهر' }}</div>
+                            <div class="text-[11px] font-bold text-slate-500">{{ year.monthLabel }}</div>
                         </div>
                         <div class="rounded-xl bg-slate-50 p-3 text-center">
                             <div
@@ -498,10 +775,10 @@ const CARD = 'rounded-2xl border border-slate-200/80 bg-white shadow-sm';
                 </div>
             </div>
 
-            <!-- Month finance (company-wide) -->
+            <!-- Month finance: company-wide, or the pools' own centres -->
             <div v-if="financeBars.length" :class="CARD" class="p-5">
                 <div class="mb-4 flex items-center justify-between gap-2">
-                    <h2 class="text-sm font-extrabold text-slate-800">الملخص المالي للشهر</h2>
+                    <h2 class="text-sm font-extrabold text-slate-800">{{ financeSource?.title }}</h2>
                     <Link href="/admin/accounting/reports" class="text-xs font-bold text-blue-600 hover:underline">التقارير المالية</Link>
                 </div>
                 <div class="space-y-3">
@@ -520,9 +797,9 @@ const CARD = 'rounded-2xl border border-slate-200/80 bg-white shadow-sm';
                 </div>
             </div>
 
-            <div class="grid gap-3 lg:grid-cols-[1fr_340px]">
+            <div v-if="booking || pos || hr" class="grid gap-3 lg:grid-cols-[1fr_340px]">
                 <!-- Today's schedule -->
-                <div v-if="canSee.bookings" :class="CARD" class="overflow-hidden">
+                <div v-if="booking" :class="CARD" class="overflow-hidden">
                     <div class="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-3">
                         <div class="flex items-center gap-3">
                             <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-blue-50 text-blue-600">
@@ -530,7 +807,9 @@ const CARD = 'rounded-2xl border border-slate-200/80 bg-white shadow-sm';
                             </span>
                             <h2 class="text-sm font-extrabold text-slate-800">جدول اليوم</h2>
                         </div>
-                        <Link :href="withHall('/admin/calendar/halls')" class="text-xs font-bold text-blue-600 hover:underline">تقويم القاعات</Link>
+                        <Link :href="withUnit(booking.calendar)" class="text-xs font-bold text-blue-600 hover:underline">{{
+                            booking.calendarLabel
+                        }}</Link>
                     </div>
 
                     <div v-if="today.length" class="divide-y divide-slate-100">

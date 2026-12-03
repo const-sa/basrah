@@ -100,14 +100,37 @@ class DashboardMetricsTest extends TestCase
             ->assertInertia(fn ($p) => $p->where('counts.finished', 1)->where('counts.upcoming', 0));
     }
 
-    public function test_chalet_bookings_are_left_out_of_the_hall_dashboard(): void
+    public function test_the_halls_view_leaves_chalet_bookings_out(): void
     {
         $this->book(Unit::where('type', 'chalet')->firstOrFail());
 
         $this->actingAs($this->user('super-admin'))
             ->get('/admin')
             ->assertOk()
-            ->assertInertia(fn ($p) => $p->where('counts.today', 0)->has('today', 0));
+            ->assertInertia(fn ($p) => $p->where('activity', 'halls')->where('counts.today', 0)->has('today', 0));
+    }
+
+    public function test_the_chalets_view_counts_chalet_bookings_only(): void
+    {
+        $chalet = Unit::where('type', 'chalet')->orderBy('id')->firstOrFail();
+
+        $this->book($chalet);
+        $this->book($this->hall());
+
+        $this->actingAs($this->user('super-admin'))
+            ->get('/admin?activity=chalets')
+            ->assertOk()
+            ->assertInertia(fn ($p) => $p
+                ->where('activity', 'chalets')
+                ->where('counts.today', 1)
+                ->where('today.0.unit', $chalet->name)
+                ->where('charts.split.by', 'unit'),
+            );
+
+        // One chalet has no event types, so its share splits by status.
+        $this->actingAs($this->user('super-admin'))
+            ->get('/admin?activity=chalets&unit_id='.$chalet->id)
+            ->assertInertia(fn ($p) => $p->where('unitId', $chalet->id)->where('charts.split.by', 'status'));
     }
 
     public function test_picking_a_hall_narrows_every_figure_to_it(): void
@@ -119,10 +142,10 @@ class DashboardMetricsTest extends TestCase
         $this->book($second, 2);
 
         $this->actingAs($this->user('super-admin'))
-            ->get('/admin?unit_id='.$second->id)
+            ->get('/admin?activity=halls&unit_id='.$second->id)
             ->assertOk()
             ->assertInertia(fn ($p) => $p
-                ->where('hallId', $second->id)
+                ->where('unitId', $second->id)
                 ->where('counts.today', 1)
                 ->where('counts.deposit_paid', 2)
                 ->has('today', 1)
@@ -131,7 +154,16 @@ class DashboardMetricsTest extends TestCase
             );
     }
 
-    public function test_company_wide_blocks_hide_while_a_hall_is_picked(): void
+    public function test_a_unit_of_another_activity_is_ignored(): void
+    {
+        $chalet = Unit::where('type', 'chalet')->firstOrFail();
+
+        $this->actingAs($this->user('super-admin'))
+            ->get('/admin?activity=halls&unit_id='.$chalet->id)
+            ->assertInertia(fn ($p) => $p->where('activity', 'halls')->where('unitId', null));
+    }
+
+    public function test_company_wide_blocks_show_on_the_default_view_only(): void
     {
         $owner = $this->user('super-admin');
 
@@ -139,24 +171,46 @@ class DashboardMetricsTest extends TestCase
             ->get('/admin')
             ->assertInertia(fn ($p) => $p->where('canSee.pos', true)->whereNot('pos', null)->whereNot('finance', null));
 
-        $this->actingAs($owner)
-            ->get('/admin?unit_id='.$this->hall()->id)
-            ->assertInertia(fn ($p) => $p
-                ->where('canSee.pos', false)
-                ->where('pos', null)
-                ->where('finance', null)
-                ->where('hr', null)
-                ->where('profitability', []),
-            );
+        foreach (['/admin?activity=halls&unit_id='.$this->hall()->id, '/admin?activity=chalets', '/admin?activity=pools'] as $url) {
+            $this->actingAs($owner)
+                ->get($url)
+                ->assertInertia(fn ($p) => $p
+                    ->where('canSee.pos', false)
+                    ->where('pos', null)
+                    ->where('finance', null)
+                    ->where('hr', null)
+                    ->where('profitability', []),
+                );
+        }
     }
 
-    public function test_the_hall_list_offers_only_halls(): void
+    public function test_the_filter_offers_halls_chalets_and_pools(): void
     {
         $halls = Unit::where('type', 'hall')->where('is_active', true)->count();
+        $chalets = Unit::where('type', 'chalet')->where('is_active', true)->count();
 
         $this->actingAs($this->user('super-admin'))
             ->get('/admin')
-            ->assertInertia(fn ($p) => $p->has('halls', $halls)->where('hallId', null)->where('charts.split.by', 'hall'));
+            ->assertInertia(fn ($p) => $p
+                ->has('filter.halls', $halls)
+                ->has('filter.chalets', $chalets)
+                ->where('filter.pools', true)
+                ->where('activity', 'halls')
+                ->where('unitId', null)
+                ->where('charts.split.by', 'unit'),
+            );
+    }
+
+    public function test_an_activity_the_user_cannot_see_falls_back_to_the_default(): void
+    {
+        $this->actingAs($this->userWith(['dashboard.view', 'hall_bookings.view']))
+            ->get('/admin?activity=pools')
+            ->assertInertia(fn ($p) => $p
+                ->where('activity', 'halls')
+                ->where('pools', null)
+                ->where('filter.pools', false)
+                ->where('filter.chalets', null),
+            );
     }
 
     public function test_a_hall_outside_the_users_scope_is_ignored(): void
@@ -170,11 +224,11 @@ class DashboardMetricsTest extends TestCase
         $this->book($other);
 
         $this->actingAs($supervisor)
-            ->get('/admin?unit_id='.$other->id)
+            ->get('/admin?activity=halls&unit_id='.$other->id)
             ->assertOk()
             ->assertInertia(fn ($p) => $p
-                ->where('hallId', null)
-                ->has('halls', 1)
+                ->where('unitId', null)
+                ->has('filter.halls', 1)
                 ->where('counts.today', 1)
                 ->has('today', 1),
             );
@@ -271,7 +325,26 @@ class DashboardMetricsTest extends TestCase
         $this->assertSame(1, $todayRow['value']);
     }
 
-    public function test_pos_metrics_reflect_actual_sales(): void
+    public function test_pos_block_reflects_actual_sales(): void
+    {
+        $owner = $this->user('super-admin');
+        $part = Item::where('code', 'SPR-001')->firstOrFail();
+
+        app(SalesService::class)->checkout([
+            'lines' => [['item_id' => $part->id, 'quantity' => 10]],
+            'payment_method_id' => $this->paymentMethodId('cash'),
+        ], $owner->id);
+
+        $this->actingAs($owner)
+            ->get('/admin')
+            ->assertOk()
+            ->assertInertia(fn ($p) => $p
+                ->where('pos.today_count', 1)
+                ->where('pos.today_total', 747.5),
+            );
+    }
+
+    public function test_the_pools_view_reads_its_own_sales(): void
     {
         $cashier = $this->user('cashier');
         $part = Item::where('code', 'SPR-001')->firstOrFail();
@@ -281,12 +354,37 @@ class DashboardMetricsTest extends TestCase
             'payment_method_id' => $this->paymentMethodId('cash'),
         ], $cashier->id);
 
+        // The cashier sees no bookings, so the pools are their default view.
         $this->actingAs($cashier)
             ->get('/admin')
             ->assertOk()
             ->assertInertia(fn ($p) => $p
-                ->where('pos.today_count', 1)
-                ->where('pos.today_total', 747.5),
+                ->where('activity', 'pools')
+                ->where('pools.sales.today_count', 1)
+                ->where('pools.sales.today_total', 747.5)
+                ->where('pools.sales.month_net', 747.5)
+                ->has('pools.charts.weekly', 7)
+                ->has('pools.charts.monthly', 12),
+            );
+    }
+
+    public function test_pools_contracts_and_books_follow_their_permissions(): void
+    {
+        $this->actingAs($this->user('cashier'))
+            ->get('/admin?activity=pools')
+            ->assertInertia(fn ($p) => $p
+                ->where('pools.canSee.contracts', false)
+                ->where('pools.contracts', null)
+                ->where('pools.charts.contracts', null)
+                ->where('pools.finance', null),
+            );
+
+        $this->actingAs($this->user('super-admin'))
+            ->get('/admin?activity=pools')
+            ->assertInertia(fn ($p) => $p
+                ->where('pools.contracts.open', 0)
+                ->has('pools.charts.contracts', 4)
+                ->has('pools.finance.profit'),
             );
     }
 
@@ -303,19 +401,20 @@ class DashboardMetricsTest extends TestCase
         $this->assertNotEmpty(array_filter($alerts, fn ($a) => str_contains($a['text'], 'حد إعادة الطلب')));
     }
 
-    public function test_cashier_sees_pos_metrics_but_not_accounting_or_bookings(): void
+    public function test_cashier_sees_pools_sales_but_not_accounting_or_bookings(): void
     {
         $this->actingAs($this->user('cashier'))
             ->get('/admin')
             ->assertOk()
             ->assertInertia(fn ($p) => $p
-                ->where('canSee.pos', true)
                 ->where('canSee.bookings', false)
                 ->where('canSee.accounting', false)
                 ->where('counts', null)
                 ->where('amounts', null)
                 ->where('charts', null)
-                ->has('halls', 0)
+                ->where('filter.halls', null)
+                ->where('filter.chalets', null)
+                ->whereNot('pools.sales', null)
                 ->where('profitability', []),
             );
     }
