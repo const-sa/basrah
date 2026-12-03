@@ -1,28 +1,39 @@
 <script setup lang="ts">
+import BarChart from '@/components/charts/BarChart.vue';
 import DonutChart from '@/components/charts/DonutChart.vue';
-import RadialGauge from '@/components/charts/RadialGauge.vue';
 import TrendArea from '@/components/charts/TrendArea.vue';
+import { usePermissions } from '@/composables/usePermissions';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { type BreadcrumbItem } from '@/types';
-import { Head, Link } from '@inertiajs/vue3';
+import { Head, Link, router } from '@inertiajs/vue3';
 import {
     AlertTriangle,
+    ArrowLeftRight,
     Banknote,
     Building2,
+    CalendarCheck,
+    CalendarClock,
     CalendarDays,
+    CalendarPlus,
+    CalendarRange,
     CalendarX,
+    CircleCheck,
     Coins,
-    DoorOpen,
+    Flag,
+    HandCoins,
+    Hourglass,
     Info,
+    ListChecks,
     Phone,
     PiggyBank,
     Receipt,
     TrendingDown,
     TrendingUp,
+    UserPlus,
     Users,
     Wallet,
 } from 'lucide-vue-next';
-import { computed, type Component } from 'vue';
+import { computed, ref, type Component } from 'vue';
 
 interface TodayRow {
     id: number;
@@ -37,42 +48,37 @@ interface TodayRow {
     remaining: number;
 }
 
-interface SeriesRow {
-    date: string;
-    label: string;
-    bookings: number;
-    value: number;
-    collected: number;
-}
-
 const props = defineProps<{
-    canSee: { bookings: boolean; pos: boolean; accounting: boolean; hr: boolean };
-    bookings: {
+    halls: { id: number; name: string }[];
+    hallId: number | null;
+    dates: { today: string; yesterday: string; tomorrow: string };
+    canSee: { bookings: boolean; totals: boolean; pos: boolean; accounting: boolean; hr: boolean };
+    counts: {
         today: number;
-        upcoming: number;
+        tomorrow: number;
         deposit_paid: number;
-        month_count: number;
-        month_value: number;
-        outstanding: number;
-        occupancy: number;
-        units_total: number;
-        units_occupied: number;
-        units_available: number;
-        today_value: number;
-        collected_today: number;
-        cancelled_month: number;
+        paid_in_full: number;
+        postponed: number;
+        cancelled: number;
+        finished: number;
+        upcoming: number;
     } | null;
-    finance: { revenue: number; expense: number; profit: number } | null;
-    clients: { total: number; new_this_month: number } | null;
+    amounts: {
+        total: number;
+        paid: number;
+        remaining: number;
+        finished: number;
+        upcoming: number;
+        kept_from_cancelled: number;
+    } | null;
+    charts: {
+        weekly: { label: string; date: string; value: number }[];
+        monthly: { metric: 'collected' | 'bookings'; rows: { label: string; value: number }[] };
+        split: { by: 'hall' | 'event_type'; segments: { label: string; value: number; color: string | null }[] };
+    } | null;
     today: TodayRow[];
-    series: SeriesRow[];
-    pos: {
-        today_total: number;
-        today_count: number;
-        month_total: number;
-        month_profit: number;
-        low_stock: number;
-    } | null;
+    finance: { revenue: number; expense: number; profit: number } | null;
+    pos: { today_total: number; today_count: number; month_total: number; month_profit: number; low_stock: number } | null;
     profitability: { name: string; revenue: number; expense: number; profit: number }[];
     hr: { employees: number; expiring_docs: number; monthly_cost: number } | null;
     alerts: { type: string; text: string; href: string }[];
@@ -80,137 +86,222 @@ const props = defineProps<{
 
 const breadcrumbs: BreadcrumbItem[] = [{ title: 'لوحة التحكم', href: '/admin' }];
 
+const { can, canActivity } = usePermissions();
+
 const money = (n: number) => new Intl.NumberFormat('ar-SA-u-nu-latn', { maximumFractionDigits: 0 }).format(n ?? 0);
 
-/*
- * لوحة داكنة: ألوان القالب مُعاد ضبطها على سطحٍ غامق (#0D1F38).
- * درجات القالب الفاتحة تسقط تحت حدّ التباين هنا، فلكل لون درجتان:
- * mark للأشكال المرسومة، وsoft للأيقونات والنصوص الصغيرة.
- */
-const BLUE = '#2E86D6';
-const TEAL = '#0FA396';
-const ORANGE = '#C08320';
-const RED = '#E05552';
-const BLUE_S = '#7CBBF0';
-const TEAL_S = '#3FC9BA';
-const ORANGE_S = '#E5B05A';
-const RED_S = '#F58F8C';
+// ── Hall filter ──────────────────────────────────────────
+const selectedHall = ref<number | null>(props.hallId);
 
-interface Kpi {
+const pickHall = () =>
+    router.get('/admin', selectedHall.value ? { unit_id: selectedHall.value } : {}, {
+        preserveScroll: true,
+        preserveState: true,
+        replace: true,
+    });
+
+const hallName = computed(() => props.halls.find((h) => h.id === props.hallId)?.name ?? 'كل القاعات');
+
+/* Links carry the picked hall so the list opens on the same numbers. */
+const withHall = (path: string, params: Record<string, string> = {}) => {
+    const q = new URLSearchParams(params);
+    if (props.hallId) q.set('unit_id', String(props.hallId));
+    const s = q.toString();
+    return s ? `${path}?${s}` : path;
+};
+
+const bookingsUrl = (params: Record<string, string> = {}) => withHall('/admin/bookings/halls', params);
+
+// ── Quick links ──────────────────────────────────────────
+interface Shortcut {
     label: string;
-    value: string | number;
-    sub?: string;
+    href: string;
     icon: Component;
-    mark: string;
-    soft: string;
-    valueColor?: string;
-    bar?: number;
-    spark?: number[];
+    tile: string;
+    glow: string;
 }
 
-const bookingSpark = computed(() => props.series.map((r) => r.bookings));
-const collectedSpark = computed(() => props.series.map((r) => r.collected));
-const seriesLabels = computed(() => props.series.map((r) => r.label));
+const shortcuts = computed<Shortcut[]>(
+    () =>
+        [
+            canActivity('clients', 'view', 'halls') && {
+                label: 'عملاء القاعات',
+                href: '/admin/halls/clients',
+                icon: UserPlus,
+                tile: 'from-blue-500 to-indigo-600',
+                glow: 'bg-blue-100',
+            },
+            can('hall_bookings.create') && {
+                label: 'حجز جديد',
+                href: '/admin/bookings/halls/create',
+                icon: CalendarPlus,
+                tile: 'from-emerald-500 to-green-600',
+                glow: 'bg-emerald-100',
+            },
+            can('hall_bookings.view') && {
+                label: 'الحجوزات',
+                href: bookingsUrl(),
+                icon: ListChecks,
+                tile: 'from-sky-500 to-cyan-600',
+                glow: 'bg-sky-100',
+            },
+            can('hall_calendar.view') && {
+                label: 'تقويم القاعات',
+                href: withHall('/admin/calendar/halls'),
+                icon: CalendarRange,
+                tile: 'from-orange-500 to-amber-600',
+                glow: 'bg-orange-100',
+            },
+        ].filter(Boolean) as Shortcut[],
+);
 
-const kpis = computed<Kpi[]>(() => {
-    const b = props.bookings;
-    const f = props.finance;
-    const c = props.clients;
-    const out: Kpi[] = [];
+// ── Stat cards ───────────────────────────────────────────
+interface StatCard {
+    label: string;
+    value: string | number;
+    icon: Component;
+    gradient: string;
+    href: string;
+}
 
-    if (b) {
+const statCards = computed<StatCard[]>(() => {
+    const c = props.counts;
+    const a = props.amounts;
+    const out: StatCard[] = [];
+
+    if (c) {
         out.push(
             {
-                label: 'حجوزات اليوم',
-                value: b.today,
-                sub: 'قادمة: ' + b.upcoming,
-                icon: CalendarDays,
-                mark: BLUE,
-                soft: BLUE_S,
-                spark: bookingSpark.value,
+                label: 'حجوزات مسددة كاملًا',
+                value: c.paid_in_full,
+                icon: CircleCheck,
+                gradient: 'from-emerald-500 to-emerald-700',
+                href: bookingsUrl({ status: 'paid_in_full' }),
             },
             {
-                label: 'قيمة حجوزات الشهر',
-                value: money(b.month_value),
-                sub: 'عدد الحجوزات: ' + b.month_count,
-                icon: Banknote,
-                mark: BLUE,
-                soft: BLUE_S,
+                label: 'حجوزات مدفوع عربونها',
+                value: c.deposit_paid,
+                icon: Hourglass,
+                gradient: 'from-amber-400 to-orange-600',
+                href: bookingsUrl({ status: 'deposit_paid' }),
             },
             {
-                label: 'مستحق على العملاء',
-                value: money(b.outstanding),
-                sub: 'مدفوع العربون: ' + b.deposit_paid,
-                icon: Coins,
-                mark: ORANGE,
-                soft: ORANGE_S,
-                valueColor: b.outstanding > 0 ? ORANGE_S : undefined,
+                label: 'حجوزات مؤجلة',
+                value: c.postponed,
+                icon: CalendarClock,
+                gradient: 'from-violet-500 to-purple-700',
+                href: bookingsUrl({ status: 'postponed' }),
             },
             {
-                label: 'إيرادات اليوم',
-                value: money(b.collected_today),
-                sub: 'قيمة حجوزات اليوم: ' + money(b.today_value),
-                icon: Wallet,
-                mark: TEAL,
-                soft: TEAL_S,
-                spark: collectedSpark.value,
-            },
-            {
-                label: 'الوحدات المتاحة اليوم',
-                value: b.units_available,
-                sub: 'من ' + b.units_total + ' وحدة نشطة',
-                icon: DoorOpen,
-                mark: TEAL,
-                soft: TEAL_S,
-                bar: b.units_total ? (b.units_available / b.units_total) * 100 : 0,
-            },
-            {
-                label: 'الحجوزات الملغاة هذا الشهر',
-                value: b.cancelled_month,
-                sub: 'خلال الشهر الجاري',
+                label: 'حجوزات ملغاة',
+                value: c.cancelled,
                 icon: CalendarX,
-                mark: ORANGE,
-                soft: ORANGE_S,
-                valueColor: b.cancelled_month > 0 ? ORANGE_S : undefined,
+                gradient: 'from-rose-500 to-red-700',
+                href: bookingsUrl({ status: 'cancelled' }),
+            },
+            {
+                label: 'حجوزات منتهية',
+                value: c.finished,
+                icon: Flag,
+                gradient: 'from-slate-500 to-slate-700',
+                href: bookingsUrl({ to: props.dates.yesterday }),
+            },
+            {
+                label: 'حجوزات غير منتهية',
+                value: c.upcoming,
+                icon: CalendarDays,
+                gradient: 'from-cyan-500 to-sky-700',
+                href: bookingsUrl({ from: props.dates.today }),
             },
         );
     }
 
-    if (c) {
-        out.push({
-            label: 'العملاء',
-            value: c.total,
-            sub: c.new_this_month + ' جديد هذا الشهر',
-            icon: Users,
-            mark: BLUE,
-            soft: BLUE_S,
-        });
-    }
-
-    if (f) {
-        out.push({
-            label: 'صافي الربح',
-            value: money(f.profit),
-            sub: 'إيراد الشهر ناقص مصروفه',
-            icon: PiggyBank,
-            mark: BLUE,
-            soft: BLUE_S,
-            valueColor: f.profit < 0 ? RED_S : undefined,
-        });
+    if (a) {
+        out.push(
+            { label: 'إجمالي مبالغ الحجوزات', value: money(a.total), icon: Banknote, gradient: 'from-blue-500 to-indigo-700', href: bookingsUrl() },
+            { label: 'المسدد (بعد خصم المسترجع)', value: money(a.paid), icon: Wallet, gradient: 'from-green-500 to-green-700', href: bookingsUrl() },
+            { label: 'المتبقي على العملاء', value: money(a.remaining), icon: Coins, gradient: 'from-orange-500 to-orange-700', href: bookingsUrl() },
+            {
+                label: 'مبالغ الحجوزات المنتهية',
+                value: money(a.finished),
+                icon: HandCoins,
+                gradient: 'from-indigo-500 to-violet-700',
+                href: bookingsUrl({ to: props.dates.yesterday }),
+            },
+            {
+                label: 'مبالغ الحجوزات غير المنتهية',
+                value: money(a.upcoming),
+                icon: PiggyBank,
+                gradient: 'from-lime-500 to-green-700',
+                href: bookingsUrl({ from: props.dates.today }),
+            },
+            {
+                label: 'مبالغ محصلة من حجوزات ملغاة',
+                value: money(a.kept_from_cancelled),
+                icon: ArrowLeftRight,
+                gradient: 'from-pink-500 to-rose-700',
+                href: bookingsUrl({ status: 'cancelled' }),
+            },
+        );
     }
 
     return out;
 });
 
-/* خطٌّ مصغّر داخل البطاقة: شكل الاتجاه فقط بلا محاور ولا أرقام. */
-const spark = (values: number[]) => {
-    const max = Math.max(1, ...values);
-    const step = values.length > 1 ? 100 / (values.length - 1) : 100;
+// ── Charts ───────────────────────────────────────────────
+const PALETTE = ['#6366F1', '#10B981', '#F59E0B', '#EC4899', '#0EA5E9', '#8B5CF6', '#EF4444', '#14B8A6'];
 
-    return values.map((v, i) => (i ? 'L' : 'M') + (i * step).toFixed(1) + ',' + (26 - (v / max) * 24).toFixed(1)).join(' ');
+// Event types store a Tailwind colour name; map it to the same shade.
+const NAMED: Record<string, string> = {
+    emerald: '#10B981',
+    green: '#22C55E',
+    teal: '#14B8A6',
+    cyan: '#06B6D4',
+    sky: '#0EA5E9',
+    blue: '#3B82F6',
+    indigo: '#6366F1',
+    violet: '#8B5CF6',
+    purple: '#A855F7',
+    pink: '#EC4899',
+    rose: '#F43F5E',
+    red: '#EF4444',
+    orange: '#F97316',
+    amber: '#F59E0B',
+    yellow: '#EAB308',
+    lime: '#84CC16',
+    slate: '#64748B',
+    gray: '#6B7280',
 };
 
-/* الإيراد والمصروف والربح: أعمدة أفقية على سُلَّمٍ واحد ليصحّ التقارن. */
+const splitSegments = computed(() =>
+    (props.charts?.split.segments ?? []).map((s, i) => ({
+        label: s.label,
+        value: s.value,
+        color: s.color?.startsWith('#') ? s.color : (NAMED[s.color ?? ''] ?? PALETTE[i % PALETTE.length]),
+    })),
+);
+
+const splitTotal = computed(() => splitSegments.value.reduce((a, s) => a + s.value, 0));
+
+const weekly = computed(() => props.charts?.weekly ?? []);
+const weeklyTotal = computed(() => weekly.value.reduce((a, d) => a + d.value, 0));
+const todayIndex = computed(() => weekly.value.findIndex((d) => d.date === props.dates.today));
+const busiestDay = computed(() => {
+    const top = weekly.value.reduce<{ label: string; value: number } | null>((m, d) => (!m || d.value > m.value ? d : m), null);
+    return top && top.value > 0 ? top.label : '—';
+});
+
+const monthly = computed(() => props.charts?.monthly);
+const monthlyIsMoney = computed(() => monthly.value?.metric === 'collected');
+const currentMonth = new Date().getMonth();
+const monthChange = computed(() => {
+    const rows = monthly.value?.rows ?? [];
+    const now = rows[currentMonth]?.value ?? 0;
+    const prev = currentMonth > 0 ? (rows[currentMonth - 1]?.value ?? 0) : 0;
+    return prev ? Math.round(((now - prev) / prev) * 100) : null;
+});
+
+// ── Lower sections ───────────────────────────────────────
 const financeBars = computed(() => {
     const f = props.finance;
 
@@ -221,50 +312,85 @@ const financeBars = computed(() => {
     const max = Math.max(1, Math.abs(f.revenue), Math.abs(f.expense), Math.abs(f.profit));
 
     return [
-        { label: 'إيرادات الشهر', value: f.revenue, color: TEAL, soft: TEAL_S, icon: TrendingUp },
-        { label: 'مصروفات الشهر', value: f.expense, color: ORANGE, soft: ORANGE_S, icon: TrendingDown },
-        { label: 'صافي الربح', value: f.profit, color: f.profit < 0 ? RED : BLUE, soft: f.profit < 0 ? RED_S : BLUE_S, icon: PiggyBank },
+        { label: 'إيرادات الشهر', value: f.revenue, bar: 'bg-emerald-500', text: 'text-emerald-600', icon: TrendingUp },
+        { label: 'مصروفات الشهر', value: f.expense, bar: 'bg-orange-500', text: 'text-orange-600', icon: TrendingDown },
+        {
+            label: 'صافي الربح',
+            value: f.profit,
+            bar: f.profit < 0 ? 'bg-red-500' : 'bg-blue-500',
+            text: f.profit < 0 ? 'text-red-600' : 'text-blue-600',
+            icon: PiggyBank,
+        },
     ].map((r) => ({ ...r, width: (Math.abs(r.value) / max) * 100 }));
 });
 
 const profitMax = computed(() => Math.max(1, ...props.profitability.map((p) => Math.max(p.revenue, p.expense))));
 
-const barColor = (c: string) => ({ amber: ORANGE_S, emerald: TEAL_S, slate: '#7C8FA8', red: RED_S, rose: RED_S })[c] ?? '#5A6E88';
+const statusBar = (c: string) =>
+    ({ amber: 'bg-amber-400', emerald: 'bg-emerald-500', violet: 'bg-violet-500', red: 'bg-red-500', rose: 'bg-rose-500' })[c] ?? 'bg-slate-400';
 
 const alertClass = (t: string) =>
     ({
-        danger: 'border-[#E05552]/45 bg-[#E05552]/10 text-[#F58F8C]',
-        warning: 'border-[#C08320]/50 bg-[#C08320]/10 text-[#E5B05A]',
-        info: 'border-[#2E86D6]/45 bg-[#2E86D6]/10 text-[#7CBBF0]',
-    })[t] ?? 'border-white/10 bg-white/5 text-slate-300';
+        danger: 'border-red-200 bg-red-50 text-red-700',
+        warning: 'border-amber-200 bg-amber-50 text-amber-800',
+        info: 'border-blue-200 bg-blue-50 text-blue-700',
+    })[t] ?? 'border-slate-200 bg-slate-50 text-slate-700';
 
-/* هالة الأيقونة: خلفية 15% وإطار داخلي 35% من لون المؤشر نفسه. */
-const halo = (c: string) => ({ background: c + '26', color: c, boxShadow: 'inset 0 0 0 1px ' + c + '59' });
-
-const CARD = 'rounded-xl border border-white/10 bg-[#0D1F38] shadow-[0_10px_30px_-18px_rgba(0,0,0,0.9)]';
+const CARD = 'rounded-2xl border border-slate-200/80 bg-white shadow-sm';
 </script>
 
 <template>
     <Head title="لوحة التحكم" />
 
     <AppLayout :breadcrumbs="breadcrumbs">
-        <div class="min-h-full space-y-4 bg-[#071427] p-5 text-slate-200">
-            <!-- الترويسة -->
-            <div class="border-b border-white/10 pb-3 text-center">
-                <h1 class="text-2xl font-bold text-slate-50">لوحة تحكم تحليلات الحجوزات والتشغيل</h1>
-                <p class="mx-auto mt-1 max-w-3xl text-xs font-medium text-slate-400">
-                    تغطي هذه اللوحة المؤشرات التشغيلية والمالية — الحجوزات والإشغال والوحدات والإيرادات والمصروفات ونقطة البيع، محكومة بصلاحياتك ونطاق
-                    وحداتك.
-                </p>
+        <div class="min-h-full space-y-5 bg-slate-50 p-4 sm:p-6">
+            <!-- Header: title, hall filter, today/tomorrow -->
+            <div class="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                    <h1 class="text-xl font-extrabold text-slate-900">لوحة التحكم</h1>
+                    <p class="mt-0.5 text-xs font-bold text-slate-500">برنامج إدارة القاعات — {{ hallName }}</p>
+                </div>
+
+                <label v-if="canSee.bookings && halls.length > 1" class="relative w-full sm:w-72">
+                    <Building2 class="pointer-events-none absolute top-1/2 h-4 w-4 -translate-y-1/2 text-indigo-500 ltr:left-3 rtl:right-3" />
+                    <select
+                        v-model="selectedHall"
+                        @change="pickHall"
+                        class="w-full rounded-xl border border-slate-200 bg-white py-2.5 text-sm font-bold text-slate-700 shadow-sm focus:border-indigo-400 focus:ring-indigo-200 ltr:pl-9 rtl:pr-9"
+                        aria-label="القاعة"
+                    >
+                        <option :value="null">كل القاعات</option>
+                        <option v-for="h in halls" :key="h.id" :value="h.id">{{ h.name }}</option>
+                    </select>
+                </label>
+
+                <div v-if="counts" class="flex flex-wrap gap-2">
+                    <Link
+                        :href="withHall('/admin/calendar/halls')"
+                        class="flex items-center gap-2 rounded-xl bg-gradient-to-l from-sky-400 to-blue-600 px-3 py-2 text-sm font-bold text-white shadow-md shadow-blue-200 transition hover:brightness-110"
+                    >
+                        <span class="grid h-7 w-7 place-items-center rounded-lg bg-white/20"><CalendarCheck class="h-4 w-4" /></span>
+                        حجوزات اليوم
+                        <span class="grid h-7 min-w-7 place-items-center rounded-full bg-black/15 px-2 text-xs" dir="ltr">{{ counts.today }}</span>
+                    </Link>
+                    <Link
+                        :href="bookingsUrl({ from: dates.tomorrow, to: dates.tomorrow })"
+                        class="flex items-center gap-2 rounded-xl bg-gradient-to-l from-teal-500 to-emerald-700 px-3 py-2 text-sm font-bold text-white shadow-md shadow-emerald-200 transition hover:brightness-110"
+                    >
+                        <span class="grid h-7 w-7 place-items-center rounded-lg bg-white/20"><CalendarPlus class="h-4 w-4" /></span>
+                        حجوزات الغد
+                        <span class="grid h-7 min-w-7 place-items-center rounded-full bg-black/15 px-2 text-xs" dir="ltr">{{ counts.tomorrow }}</span>
+                    </Link>
+                </div>
             </div>
 
-            <!-- تنبيهات تحتاج تصرّفًا -->
+            <!-- Alerts -->
             <div v-if="alerts.length" class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <Link
                     v-for="(a, i) in alerts"
                     :key="i"
                     :href="a.href"
-                    class="flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-bold transition hover:brightness-125"
+                    class="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition hover:brightness-95"
                     :class="alertClass(a.type)"
                 >
                     <component :is="a.type === 'info' ? Info : AlertTriangle" class="h-4 w-4 shrink-0" />
@@ -272,222 +398,223 @@ const CARD = 'rounded-xl border border-white/10 bg-[#0D1F38] shadow-[0_10px_30px
                 </Link>
             </div>
 
-            <!-- بطاقات المؤشرات -->
-            <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <div v-for="k in kpis" :key="k.label" :class="CARD" class="p-4">
-                    <div class="flex items-start justify-between gap-2">
-                        <div class="min-w-0">
-                            <div class="text-[11px] font-bold text-slate-400">{{ k.label }}</div>
-                            <div class="mt-2 text-2xl font-extrabold leading-none" :style="{ color: k.valueColor ?? '#F1F5F9' }" dir="ltr">
-                                {{ k.value }}
-                            </div>
-                            <div v-if="k.sub" class="mt-1.5 text-[11px] font-medium text-slate-500">{{ k.sub }}</div>
+            <!-- Quick links -->
+            <div v-if="shortcuts.length" class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <Link
+                    v-for="s in shortcuts"
+                    :key="s.label"
+                    :href="s.href"
+                    class="group relative flex items-center gap-3 overflow-hidden rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md"
+                >
+                    <span class="absolute -bottom-10 h-24 w-24 rounded-full opacity-70 ltr:-right-8 rtl:-left-8" :class="s.glow"></span>
+                    <span
+                        class="relative grid h-12 w-12 shrink-0 place-items-center rounded-xl bg-gradient-to-br text-white shadow-md"
+                        :class="s.tile"
+                    >
+                        <component :is="s.icon" class="h-6 w-6" />
+                    </span>
+                    <span class="relative text-sm font-extrabold text-slate-800">{{ s.label }}</span>
+                </Link>
+            </div>
+
+            <!-- Stat cards -->
+            <div v-if="statCards.length" class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <Link
+                    v-for="k in statCards"
+                    :key="k.label"
+                    :href="k.href"
+                    class="relative flex items-center justify-between gap-3 overflow-hidden rounded-2xl bg-gradient-to-br p-5 text-white shadow-md transition hover:-translate-y-0.5 hover:shadow-lg"
+                    :class="k.gradient"
+                >
+                    <span class="absolute -bottom-12 h-32 w-32 rounded-full bg-white/10 ltr:-right-10 rtl:-left-10"></span>
+                    <div class="relative min-w-0">
+                        <div class="text-2xl font-extrabold leading-none" dir="ltr">{{ k.value }}</div>
+                        <div class="mt-2 text-sm font-bold text-white/90">{{ k.label }}</div>
+                    </div>
+                    <span class="relative grid h-12 w-12 shrink-0 place-items-center rounded-xl bg-white/20 ring-1 ring-white/30">
+                        <component :is="k.icon" class="h-6 w-6" />
+                    </span>
+                </Link>
+            </div>
+
+            <!-- Charts -->
+            <div v-if="charts" class="grid gap-3 lg:grid-cols-3">
+                <!-- Share per hall / event type -->
+                <div :class="CARD" class="p-5">
+                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">
+                        {{ charts.split.by === 'hall' ? 'توزيع الحجوزات حسب القاعة' : 'توزيع الحجوزات حسب نوع المناسبة' }}
+                    </h2>
+                    <DonutChart v-if="splitTotal" :segments="splitSegments" :center-value="splitTotal" center-label="حجز قائم" />
+                    <p v-else class="py-16 text-center text-sm font-medium text-slate-400">لا حجوزات بعد</p>
+                </div>
+
+                <!-- This week -->
+                <div :class="CARD" class="flex flex-col p-5">
+                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">الحجوزات الأسبوعية</h2>
+                    <BarChart :values="weekly.map((d) => d.value)" :labels="weekly.map((d) => d.label)" color="#6366F1" :highlight="todayIndex" />
+                    <div class="mt-auto grid grid-cols-2 gap-2 pt-4">
+                        <div class="rounded-xl bg-slate-50 p-3 text-center">
+                            <div class="text-lg font-extrabold text-indigo-600" dir="ltr">{{ weeklyTotal }}</div>
+                            <div class="text-[11px] font-bold text-slate-500">مناسبات هذا الأسبوع</div>
                         </div>
-                        <span class="grid h-10 w-10 shrink-0 place-items-center rounded-lg" :style="halo(k.soft)">
-                            <component :is="k.icon" class="h-5 w-5" />
-                        </span>
-                    </div>
-
-                    <svg v-if="k.spark?.length" viewBox="0 0 100 28" preserveAspectRatio="none" class="mt-3 h-7 w-full" aria-hidden="true">
-                        <path :d="spark(k.spark)" fill="none" :stroke="k.mark" stroke-width="2" vector-effect="non-scaling-stroke" />
-                    </svg>
-                    <div v-else-if="k.bar !== undefined" class="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
-                        <div class="h-full rounded-full" :style="{ width: k.bar + '%', background: k.mark }"></div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- الرسوم -->
-            <div class="grid gap-3 lg:grid-cols-4">
-                <div v-if="canSee.bookings && series.length" :class="CARD" class="p-4 lg:col-span-2">
-                    <div class="mb-3 flex items-center justify-between gap-2">
-                        <h2 class="text-sm font-bold text-slate-200">حركة آخر أربعة عشر يومًا</h2>
-                        <span class="text-[11px] font-bold text-slate-500">مرِّر فوق الرسم لقراءة اليوم</span>
-                    </div>
-                    <div class="space-y-3">
-                        <TrendArea :values="bookingSpark" :labels="seriesLabels" :color="BLUE" title="عدد الحجوزات" :height="118" />
-                        <TrendArea :values="collectedSpark" :labels="seriesLabels" :color="TEAL" title="المتحصَّل" :height="118" />
+                        <div class="rounded-xl bg-slate-50 p-3 text-center">
+                            <div class="text-lg font-extrabold text-indigo-600">{{ busiestDay }}</div>
+                            <div class="text-[11px] font-bold text-slate-500">أكثر يوم حجزًا</div>
+                        </div>
                     </div>
                 </div>
 
-                <div v-if="bookings" :class="CARD" class="flex flex-col items-center justify-center gap-2 p-4">
-                    <h2 class="self-start text-sm font-bold text-slate-200">إشغال الشهر</h2>
-                    <RadialGauge :value="bookings.occupancy" :color="TEAL" caption="من ليالي الشهر" />
-                    <p class="text-center text-[11px] font-medium text-slate-500">ليالٍ محجوزة ÷ (الوحدات × أيام الشهر)</p>
-                </div>
-
-                <div v-if="bookings" :class="CARD" class="flex flex-col items-center justify-center gap-2 p-4">
-                    <h2 class="self-start text-sm font-bold text-slate-200">وحدات اليوم</h2>
-                    <DonutChart
-                        :segments="[
-                            { label: 'مشغولة', value: bookings.units_occupied, color: BLUE },
-                            { label: 'متاحة', value: bookings.units_available, color: TEAL },
-                        ]"
-                        :center-value="bookings.units_occupied + '/' + bookings.units_total"
-                        center-label="مشغولة الآن"
+                <!-- This year by month -->
+                <div v-if="monthly" :class="CARD" class="flex flex-col p-5">
+                    <h2 class="mb-4 text-center text-sm font-extrabold text-slate-800">
+                        {{ monthlyIsMoney ? 'تطور الإيرادات' : 'تطور الحجوزات' }}
+                    </h2>
+                    <TrendArea
+                        :values="monthly.rows.map((r) => r.value)"
+                        :labels="monthly.rows.map((r) => r.label)"
+                        color="#10B981"
+                        :title="monthlyIsMoney ? 'المحصَّل هذا العام' : 'حجوزات هذا العام'"
+                        :format="monthlyIsMoney ? money : undefined"
+                        :height="190"
                     />
+                    <div class="mt-auto grid grid-cols-2 gap-2 pt-4">
+                        <div class="rounded-xl bg-slate-50 p-3 text-center">
+                            <div class="text-lg font-extrabold text-emerald-600" dir="ltr">
+                                {{ monthlyIsMoney ? money(monthly.rows[currentMonth]?.value ?? 0) : (monthly.rows[currentMonth]?.value ?? 0) }}
+                            </div>
+                            <div class="text-[11px] font-bold text-slate-500">{{ monthlyIsMoney ? 'محصَّل هذا الشهر' : 'حجوزات هذا الشهر' }}</div>
+                        </div>
+                        <div class="rounded-xl bg-slate-50 p-3 text-center">
+                            <div
+                                class="text-lg font-extrabold"
+                                :class="monthChange === null ? 'text-slate-400' : monthChange >= 0 ? 'text-emerald-600' : 'text-red-600'"
+                                dir="ltr"
+                            >
+                                {{ monthChange === null ? '—' : (monthChange > 0 ? '+' : '') + monthChange + '%' }}
+                            </div>
+                            <div class="text-[11px] font-bold text-slate-500">مقارنة بالشهر السابق</div>
+                        </div>
+                    </div>
                 </div>
             </div>
 
-            <!-- الملخص المالي -->
-            <div v-if="financeBars.length" :class="CARD" class="p-4">
-                <div class="mb-3 flex items-center justify-between gap-2">
-                    <h2 class="text-sm font-bold text-slate-200">الملخص المالي للشهر</h2>
-                    <Link href="/admin/accounting/reports" class="text-xs font-bold hover:underline" :style="{ color: BLUE_S }">
-                        التقارير المالية
-                    </Link>
+            <!-- Month finance (company-wide) -->
+            <div v-if="financeBars.length" :class="CARD" class="p-5">
+                <div class="mb-4 flex items-center justify-between gap-2">
+                    <h2 class="text-sm font-extrabold text-slate-800">الملخص المالي للشهر</h2>
+                    <Link href="/admin/accounting/reports" class="text-xs font-bold text-blue-600 hover:underline">التقارير المالية</Link>
                 </div>
                 <div class="space-y-3">
                     <div v-for="r in financeBars" :key="r.label">
-                        <div class="mb-1 flex items-center justify-between gap-2 text-[11px] font-bold">
-                            <span class="flex items-center gap-1.5 text-slate-400">
-                                <component :is="r.icon" class="h-3.5 w-3.5" :style="{ color: r.soft }" />
+                        <div class="mb-1 flex items-center justify-between gap-2 text-xs font-bold">
+                            <span class="flex items-center gap-1.5 text-slate-600">
+                                <component :is="r.icon" class="h-4 w-4" :class="r.text" />
                                 {{ r.label }}
                             </span>
-                            <span :style="{ color: r.soft }" dir="ltr">{{ money(r.value) }}</span>
+                            <span :class="r.text" dir="ltr">{{ money(r.value) }}</span>
                         </div>
-                        <div class="h-2 overflow-hidden rounded-full bg-white/[0.07]">
-                            <div class="h-full rounded-full" :style="{ width: r.width + '%', background: r.color }"></div>
+                        <div class="h-2 overflow-hidden rounded-full bg-slate-100">
+                            <div class="h-full rounded-full" :class="r.bar" :style="{ width: r.width + '%' }"></div>
                         </div>
                     </div>
                 </div>
             </div>
 
             <div class="grid gap-3 lg:grid-cols-[1fr_340px]">
-                <!-- جدول اليوم -->
+                <!-- Today's schedule -->
                 <div v-if="canSee.bookings" :class="CARD" class="overflow-hidden">
-                    <div class="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
+                    <div class="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-3">
                         <div class="flex items-center gap-3">
-                            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg" :style="halo(BLUE_S)">
+                            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-blue-50 text-blue-600">
                                 <CalendarDays class="h-5 w-5" />
                             </span>
-                            <h2 class="text-sm font-bold text-slate-200">جدول اليوم</h2>
+                            <h2 class="text-sm font-extrabold text-slate-800">جدول اليوم</h2>
                         </div>
-                        <div class="flex gap-3">
-                            <Link href="/admin/calendar/halls" class="text-xs font-bold hover:underline" :style="{ color: BLUE_S }">
-                                تقويم القاعات
-                            </Link>
-                            <Link href="/admin/calendar/chalets" class="text-xs font-bold hover:underline" :style="{ color: TEAL_S }">
-                                تقويم الشاليهات
-                            </Link>
-                        </div>
+                        <Link :href="withHall('/admin/calendar/halls')" class="text-xs font-bold text-blue-600 hover:underline">تقويم القاعات</Link>
                     </div>
 
-                    <div v-if="today.length" class="divide-y divide-white/5">
-                        <div v-for="r in today" :key="r.id" class="flex flex-wrap items-center gap-3 px-4 py-3 transition hover:bg-white/[0.03]">
-                            <span class="h-8 w-1 shrink-0 rounded-full" :style="{ background: barColor(r.color) }"></span>
+                    <div v-if="today.length" class="divide-y divide-slate-100">
+                        <div v-for="r in today" :key="r.id" class="flex flex-wrap items-center gap-3 px-5 py-3 transition hover:bg-slate-50">
+                            <span class="h-8 w-1 shrink-0 rounded-full" :class="statusBar(r.color)"></span>
                             <div class="min-w-0 flex-1">
                                 <div class="flex flex-wrap items-center gap-2">
-                                    <span class="font-bold text-slate-100">{{ r.unit }}</span>
-                                    <span class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-slate-300">{{ r.scope }}</span>
-                                    <span class="text-xs font-semibold text-slate-400">{{ r.period }}</span>
+                                    <span class="font-bold text-slate-800">{{ r.unit }}</span>
+                                    <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">{{ r.scope }}</span>
+                                    <span class="text-xs font-semibold text-slate-500">{{ r.period }}</span>
                                 </div>
                                 <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-                                    <span class="font-bold text-slate-400">{{ r.client ?? 'بلا عميل' }}</span>
-                                    <a
-                                        v-if="r.mobile"
-                                        :href="`tel:${r.mobile}`"
-                                        class="inline-flex items-center gap-0.5"
-                                        :style="{ color: BLUE_S }"
-                                        dir="ltr"
-                                    >
+                                    <span class="font-bold text-slate-600">{{ r.client ?? 'بلا عميل' }}</span>
+                                    <a v-if="r.mobile" :href="`tel:${r.mobile}`" class="inline-flex items-center gap-0.5 text-blue-600" dir="ltr">
                                         <Phone class="h-3 w-3" /> {{ r.mobile }}
                                     </a>
                                     <span dir="ltr">{{ r.reference }}</span>
                                 </div>
                             </div>
-                            <span v-if="r.remaining > 0" class="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-bold" :style="halo(ORANGE_S)">
+                            <span v-if="r.remaining > 0" class="shrink-0 rounded-lg bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-orange-700">
                                 متبقٍ {{ money(r.remaining) }}
                             </span>
-                            <span v-else class="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-bold" :style="halo(TEAL_S)">مسدَّد</span>
+                            <span v-else class="shrink-0 rounded-lg bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700">مسدَّد</span>
                         </div>
                     </div>
-                    <p v-else class="py-12 text-center text-sm font-medium text-slate-500">لا حجوزات اليوم</p>
+                    <p v-else class="py-12 text-center text-sm font-medium text-slate-400">لا حجوزات اليوم</p>
                 </div>
 
-                <div class="space-y-3">
-                    <!-- نقطة البيع -->
-                    <div v-if="pos" :class="CARD" class="p-4">
+                <div v-if="pos || hr" class="space-y-3">
+                    <!-- POS -->
+                    <div v-if="pos" :class="CARD" class="p-5">
                         <div class="mb-3 flex items-center gap-3">
-                            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg" :style="halo(TEAL_S)">
+                            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-teal-50 text-teal-600">
                                 <Receipt class="h-5 w-5" />
                             </span>
-                            <h2 class="text-sm font-bold text-slate-200">نقطة البيع</h2>
+                            <h2 class="text-sm font-extrabold text-slate-800">نقطة البيع</h2>
                         </div>
                         <div class="space-y-2 text-sm">
                             <div class="flex justify-between">
-                                <span class="text-slate-400">مبيعات اليوم</span>
-                                <span class="font-bold text-slate-100" dir="ltr">{{ money(pos.today_total) }}</span>
+                                <span class="text-slate-500">مبيعات اليوم</span>
+                                <span class="font-bold text-slate-800" dir="ltr">{{ money(pos.today_total) }}</span>
                             </div>
                             <div class="flex justify-between">
-                                <span class="text-slate-400">عدد الفواتير</span>
-                                <span class="font-bold text-slate-300" dir="ltr">{{ pos.today_count }}</span>
+                                <span class="text-slate-500">عدد الفواتير</span>
+                                <span class="font-bold text-slate-700" dir="ltr">{{ pos.today_count }}</span>
                             </div>
-                            <div class="flex justify-between border-t border-white/10 pt-2">
-                                <span class="text-slate-400">مبيعات الشهر</span>
-                                <span class="font-bold" :style="{ color: BLUE_S }" dir="ltr">{{ money(pos.month_total) }}</span>
+                            <div class="flex justify-between border-t border-slate-100 pt-2">
+                                <span class="text-slate-500">مبيعات الشهر</span>
+                                <span class="font-bold text-blue-600" dir="ltr">{{ money(pos.month_total) }}</span>
                             </div>
                             <div class="flex justify-between">
-                                <span class="text-slate-400">مجمل الربح</span>
-                                <span class="font-bold" :style="{ color: TEAL_S }" dir="ltr">{{ money(pos.month_profit) }}</span>
+                                <span class="text-slate-500">مجمل الربح</span>
+                                <span class="font-bold text-teal-600" dir="ltr">{{ money(pos.month_profit) }}</span>
                             </div>
                         </div>
                         <Link
                             href="/admin/pos"
-                            class="mt-3 block rounded-lg px-3 py-2 text-center text-xs font-bold text-white hover:brightness-110"
-                            :style="{ background: TEAL }"
+                            class="mt-3 block rounded-xl bg-teal-600 px-3 py-2 text-center text-xs font-bold text-white hover:bg-teal-700"
                         >
                             شاشة الفواتير
                         </Link>
                     </div>
 
-                    <!-- الموارد البشرية -->
-                    <div v-if="hr" :class="CARD" class="p-4">
+                    <!-- HR -->
+                    <div v-if="hr" :class="CARD" class="p-5">
                         <div class="mb-3 flex items-center gap-3">
-                            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg" :style="halo(ORANGE_S)">
-                                <Wallet class="h-5 w-5" />
+                            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-orange-50 text-orange-600">
+                                <Users class="h-5 w-5" />
                             </span>
-                            <h2 class="text-sm font-bold text-slate-200">الموظفون</h2>
+                            <h2 class="text-sm font-extrabold text-slate-800">الموظفون</h2>
                         </div>
                         <div class="space-y-2 text-sm">
                             <div class="flex justify-between">
-                                <span class="text-slate-400">على رأس العمل</span>
-                                <span class="font-bold text-slate-100" dir="ltr">{{ hr.employees }}</span>
+                                <span class="text-slate-500">على رأس العمل</span>
+                                <span class="font-bold text-slate-800" dir="ltr">{{ hr.employees }}</span>
                             </div>
                             <div class="flex justify-between">
-                                <span class="text-slate-400">كلفة الرواتب الشهرية</span>
-                                <span class="font-bold" :style="{ color: BLUE_S }" dir="ltr">{{ money(hr.monthly_cost) }}</span>
+                                <span class="text-slate-500">كلفة الرواتب الشهرية</span>
+                                <span class="font-bold text-blue-600" dir="ltr">{{ money(hr.monthly_cost) }}</span>
                             </div>
                             <div class="flex justify-between">
-                                <span class="text-slate-400">وثائق توشك</span>
-                                <span class="font-bold" :style="{ color: hr.expiring_docs ? ORANGE_S : TEAL_S }" dir="ltr">
+                                <span class="text-slate-500">وثائق توشك</span>
+                                <span class="font-bold" :class="hr.expiring_docs ? 'text-orange-600' : 'text-emerald-600'" dir="ltr">
                                     {{ hr.expiring_docs }}
-                                </span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- الوحدات بالأرقام -->
-                    <div v-if="bookings" :class="CARD" class="p-4">
-                        <div class="mb-3 flex items-center gap-3">
-                            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg" :style="halo(BLUE_S)">
-                                <Building2 class="h-5 w-5" />
-                            </span>
-                            <h2 class="text-sm font-bold text-slate-200">الوحدات</h2>
-                        </div>
-                        <div class="space-y-2 text-sm">
-                            <div class="flex justify-between">
-                                <span class="text-slate-400">وحدات نشطة</span>
-                                <span class="font-bold text-slate-100" dir="ltr">{{ bookings.units_total }}</span>
-                            </div>
-                            <div class="flex justify-between">
-                                <span class="text-slate-400">مشغولة اليوم</span>
-                                <span class="font-bold" :style="{ color: BLUE_S }" dir="ltr">{{ bookings.units_occupied }}</span>
-                            </div>
-                            <div class="flex justify-between">
-                                <span class="text-slate-400">مدفوع العربون</span>
-                                <span class="font-bold" :style="{ color: bookings.deposit_paid ? ORANGE_S : TEAL_S }" dir="ltr">
-                                    {{ bookings.deposit_paid }}
                                 </span>
                             </div>
                         </div>
@@ -495,42 +622,42 @@ const CARD = 'rounded-xl border border-white/10 bg-[#0D1F38] shadow-[0_10px_30px
                 </div>
             </div>
 
-            <!-- ربحية الوحدات -->
+            <!-- Unit profitability (company-wide) -->
             <div v-if="canSee.accounting && profitability.length" :class="CARD" class="overflow-hidden">
-                <div class="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
+                <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-3">
                     <div class="flex items-center gap-3">
-                        <span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg" :style="halo(BLUE_S)">
+                        <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-blue-50 text-blue-600">
                             <TrendingUp class="h-5 w-5" />
                         </span>
-                        <h2 class="text-sm font-bold text-slate-200">ربحية الوحدات هذا الشهر</h2>
+                        <h2 class="text-sm font-extrabold text-slate-800">ربحية الوحدات هذا الشهر</h2>
                     </div>
-                    <ul class="flex items-center gap-3 text-[11px] font-bold text-slate-400">
-                        <li class="flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-sm" :style="{ background: TEAL }"></span>الإيراد</li>
-                        <li class="flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-sm" :style="{ background: ORANGE }"></span>المصروف</li>
+                    <ul class="flex items-center gap-3 text-[11px] font-bold text-slate-500">
+                        <li class="flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-sm bg-emerald-500"></span>الإيراد</li>
+                        <li class="flex items-center gap-1.5"><span class="h-2.5 w-2.5 rounded-sm bg-orange-500"></span>المصروف</li>
                     </ul>
                 </div>
 
-                <div class="divide-y divide-white/5">
-                    <div v-for="p in profitability" :key="p.name" class="px-4 py-3">
+                <div class="divide-y divide-slate-100">
+                    <div v-for="p in profitability" :key="p.name" class="px-5 py-3">
                         <div class="mb-2 flex items-center justify-between gap-2">
-                            <span class="text-sm font-bold text-slate-100">{{ p.name }}</span>
-                            <span class="text-sm font-extrabold" :style="{ color: p.profit >= 0 ? BLUE_S : RED_S }" dir="ltr">
+                            <span class="text-sm font-bold text-slate-800">{{ p.name }}</span>
+                            <span class="text-sm font-extrabold" :class="p.profit >= 0 ? 'text-blue-600' : 'text-red-600'" dir="ltr">
                                 {{ money(p.profit) }}
                             </span>
                         </div>
                         <div class="flex items-center gap-2">
                             <span class="w-12 shrink-0 text-[10px] font-bold text-slate-500">الإيراد</span>
-                            <div class="h-2 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
-                                <div class="h-full rounded-full" :style="{ width: (p.revenue / profitMax) * 100 + '%', background: TEAL }"></div>
+                            <div class="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
+                                <div class="h-full rounded-full bg-emerald-500" :style="{ width: (p.revenue / profitMax) * 100 + '%' }"></div>
                             </div>
-                            <span class="w-20 shrink-0 text-left text-[11px] font-bold text-slate-300" dir="ltr">{{ money(p.revenue) }}</span>
+                            <span class="w-20 shrink-0 text-left text-[11px] font-bold text-slate-600" dir="ltr">{{ money(p.revenue) }}</span>
                         </div>
                         <div class="mt-1.5 flex items-center gap-2">
                             <span class="w-12 shrink-0 text-[10px] font-bold text-slate-500">المصروف</span>
-                            <div class="h-2 flex-1 overflow-hidden rounded-full bg-white/[0.07]">
-                                <div class="h-full rounded-full" :style="{ width: (p.expense / profitMax) * 100 + '%', background: ORANGE }"></div>
+                            <div class="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
+                                <div class="h-full rounded-full bg-orange-500" :style="{ width: (p.expense / profitMax) * 100 + '%' }"></div>
                             </div>
-                            <span class="w-20 shrink-0 text-left text-[11px] font-bold text-slate-300" dir="ltr">{{ money(p.expense) }}</span>
+                            <span class="w-20 shrink-0 text-left text-[11px] font-bold text-slate-600" dir="ltr">{{ money(p.expense) }}</span>
                         </div>
                     </div>
                 </div>

@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\Booking;
 use App\Models\BookingPayment;
-use App\Models\Client;
 use App\Models\CostCenter;
 use App\Models\Employee;
 use App\Models\Item;
@@ -16,6 +15,7 @@ use App\Models\Unit;
 use App\Services\Accounting\CostCenterStatementService;
 use App\Support\LandingPage;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -46,149 +46,207 @@ class DashboardController extends Controller
         $today = CarbonImmutable::now()->startOfDay();
         $monthStart = $today->startOfMonth();
 
+        $canHalls = $user->hasPermission('hall_bookings.view');
+        $seesTotals = $canHalls && $user->hasPermission('hall_bookings.totals');
+
+        // The hall filter: only halls the user can reach, so a forged id is ignored.
+        $halls = $canHalls
+            ? Unit::visibleTo($user)->where('type', 'hall')->where('is_active', true)->orderBy('sort_order')->get(['id', 'name'])
+            : collect();
+        $hallId = $halls->contains('id', $request->integer('unit_id')) ? $request->integer('unit_id') : null;
+
+        // Company-wide blocks can't be narrowed to one hall, so they hide while one is picked.
+        $companyWide = $hallId === null;
+
+        $scope = fn () => $this->hallBookings($user, $hallId);
+
         return Inertia::render('Dashboard', [
-            'canSee' => [
-                'bookings' => $user->hasAnyPermission('hall_bookings.view', 'chalet_bookings.view'),
-                'pos' => $user->hasPermission('sales.view') || $user->hasPermission('pos.view'),
-                'accounting' => $user->hasPermission('fin_reports.view'),
-                'hr' => $user->hasPermission('staff.view'),
+            'halls' => $halls->map(fn (Unit $u) => ['id' => $u->id, 'name' => $u->name])->values(),
+            'hallId' => $hallId,
+            // Server dates for the card links, so they match the counts whatever the browser's clock.
+            'dates' => [
+                'today' => $today->toDateString(),
+                'yesterday' => $today->subDay()->toDateString(),
+                'tomorrow' => $today->addDay()->toDateString(),
             ],
-            'bookings' => $user->hasAnyPermission('hall_bookings.view', 'chalet_bookings.view') ? $this->bookingStats($user, $today, $monthStart) : null,
-            'today' => $user->hasAnyPermission('hall_bookings.view', 'chalet_bookings.view') ? $this->todaySchedule($user, $today) : [],
-            'series' => $user->hasAnyPermission('hall_bookings.view', 'chalet_bookings.view') ? $this->series($user, $today) : [],
-            'pos' => ($user->hasPermission('sales.view') || $user->hasPermission('pos.view'))
-                ? $this->posStats($user, $today, $monthStart) : null,
-            'profitability' => $user->hasPermission('fin_reports.view')
-                ? $this->profitability($monthStart, $today) : [],
-            'finance' => $user->hasPermission('fin_reports.view')
-                ? $this->monthFinance($monthStart, $today) : null,
-            'clients' => $user->hasPermission('clients.view') ? [
-                'total' => Client::where('is_walk_in', false)->count(),
-                'new_this_month' => Client::where('is_walk_in', false)
-                    ->whereDate('created_at', '>=', $monthStart->toDateString())
-                    ->count(),
+            'canSee' => [
+                'bookings' => $canHalls,
+                'totals' => $seesTotals,
+                'pos' => $companyWide && ($user->hasPermission('sales.view') || $user->hasPermission('pos.view')),
+                'accounting' => $companyWide && $user->hasPermission('fin_reports.view'),
+                'hr' => $companyWide && $user->hasPermission('staff.view'),
+            ],
+            'counts' => $canHalls ? $this->hallCounts($scope, $today) : null,
+            'amounts' => $seesTotals ? $this->hallAmounts($scope, $today) : null,
+            'charts' => $canHalls ? [
+                'weekly' => $this->weekly($scope, $today),
+                'monthly' => $this->monthly($scope, $today, $seesTotals),
+                'split' => $this->split($scope, $halls, $hallId),
             ] : null,
-            'hr' => $user->hasPermission('staff.view') ? $this->hrStats() : null,
+            'today' => $canHalls ? $this->todaySchedule($scope) : [],
+            'pos' => $companyWide && ($user->hasPermission('sales.view') || $user->hasPermission('pos.view'))
+                ? $this->posStats($user, $today, $monthStart) : null,
+            'profitability' => $companyWide && $user->hasPermission('fin_reports.view')
+                ? $this->profitability($monthStart, $today) : [],
+            'finance' => $companyWide && $user->hasPermission('fin_reports.view')
+                ? $this->monthFinance($monthStart, $today) : null,
+            'hr' => $companyWide && $user->hasPermission('staff.view') ? $this->hrStats() : null,
             'alerts' => $this->alerts($user),
         ]);
     }
 
     /**
-     * @return array<string, mixed>
+     * Hall bookings the user can see — one hall, or every hall when none is picked.
      */
-    private function bookingStats($user, CarbonImmutable $today, CarbonImmutable $monthStart): array
+    private function hallBookings($user, ?int $hallId): Builder
     {
-        $base = fn () => Booking::query()->visibleTo($user);
+        return Booking::query()
+            ->visibleTo($user)
+            ->when(
+                $hallId,
+                fn ($q) => $q->where('unit_id', $hallId),
+                fn ($q) => $q->whereHas('unit', fn ($u) => $u->where('type', 'hall')),
+            );
+    }
 
-        $monthly = $base()->blocking()
-            ->whereBetween('booking_date', [$monthStart->toDateString(), $monthStart->endOfMonth()->toDateString()]);
-
-        // الوحدات المشغولة اليوم تُحسب بالوحدات لا بالحجوزات: قاعةٌ فيها
-        // حجزان صباحي ومسائي مشغولةٌ مرةً واحدة في نظر من يسأل «ما المتاح؟».
-        $occupied = $base()->blocking()
-            ->today()
-            ->distinct()
-            ->count('unit_id');
-
-        $units = Unit::visibleTo($user)->where('is_active', true)->count();
+    /**
+     * Booking counts: today/tomorrow, each status, finished vs still to come.
+     *
+     * @return array<string, int>
+     */
+    private function hallCounts(callable $scope, CarbonImmutable $today): array
+    {
+        $byStatus = $scope()->groupBy('status')->selectRaw('status, COUNT(*) AS c')->pluck('c', 'status');
 
         return [
-            'today' => $base()->blocking()->today()->count(),
-            'upcoming' => $base()->blocking()->whereDate('booking_date', '>', $today->toDateString())->count(),
-            'deposit_paid' => $base()->where('status', 'deposit_paid')->count(),
-            'month_count' => (clone $monthly)->count(),
-            'month_value' => round((float) (clone $monthly)->sum('total_amount'), 2),
-            'outstanding' => round(
-                (float) $base()->blocking()->sum('total_amount') - (float) $base()->blocking()->sum('paid_amount'),
-                2,
-            ),
-            // نسبة إشغال الشهر = ليالٍ محجوزة ÷ (عدد الوحدات × أيام الشهر)
-            'occupancy' => $this->occupancy($user, $monthStart),
-
-            // §13: المشغول والمتاح الآن، وإيراد اليوم، وملغى الشهر.
-            'units_total' => $units,
-            'units_occupied' => $occupied,
-            'units_available' => max(0, $units - $occupied),
-            'today_value' => round(
-                (float) $base()->blocking()->whereDate('booking_date', $today->toDateString())->sum('total_amount'),
-                2,
-            ),
-            'collected_today' => $this->collectedToday($user, $today),
-            'cancelled_month' => $base()
-                ->where('status', 'cancelled')
-                ->whereBetween('booking_date', [$monthStart->toDateString(), $monthStart->endOfMonth()->toDateString()])
-                ->count(),
+            'today' => $scope()->blocking()->today()->count(),
+            'tomorrow' => $scope()->blocking()->whereDate('booking_date', $today->addDay()->toDateString())->count(),
+            ...collect(array_keys(Booking::STATUSES))->mapWithKeys(fn ($s) => [$s => (int) ($byStatus[$s] ?? 0)])->all(),
+            'finished' => $scope()->blocking()->whereDate('booking_date', '<', $today->toDateString())->count(),
+            'upcoming' => $scope()->blocking()->whereDate('booking_date', '>=', $today->toDateString())->count(),
         ];
     }
 
     /**
-     * حركة آخر أربعة عشر يومًا — عدد الحجوزات وما تحصّل فعلًا كل يوم.
+     * Booking money — behind hall_bookings.totals, like the bookings list footer.
      *
-     * الرسم يحتاج صفًّا لكل يوم حتى الأيام الخالية، وإلا انكمش المحور
-     * وأظهر ارتفاعًا كاذبًا بين يومين متباعدين.
-     *
-     * @return list<array<string, mixed>>
+     * @return array<string, float>
      */
-    private function series($user, CarbonImmutable $today): array
+    private function hallAmounts(callable $scope, CarbonImmutable $today): array
     {
-        $from = $today->subDays(13);
+        $sum = fn ($q, string $col) => round((float) $q->sum($col), 2);
 
-        // whereDate لا whereBetween: عمود التاريخ قد يحمل وقتًا في بعض
-        // المحرّكات، فتسقط مقارنةُ النصّ صفوفَ اليوم الأخير.
-        $bookings = Booking::visibleTo($user)->blocking()
-            ->whereDate('booking_date', '>=', $from->toDateString())
-            ->whereDate('booking_date', '<=', $today->toDateString())
-            ->groupBy('booking_date')
-            ->selectRaw('booking_date, COUNT(*) AS c, SUM(total_amount) AS v')
-            ->get()
-            ->keyBy(fn ($r) => CarbonImmutable::parse($r->booking_date)->toDateString());
+        // paid_amount is already net of refunds and leaves the security deposit out.
+        $total = $sum($scope()->blocking(), 'total_amount');
+        $paid = $sum($scope()->blocking(), 'paid_amount');
 
-        // الدفعات تُجمع في PHP لأن الاسترداد يُطرح ولا يُجمع.
-        $payments = BookingPayment::query()
-            ->whereHas('booking', fn ($q) => $q->visibleTo($user))
-            ->whereDate('paid_on', '>=', $from->toDateString())
-            ->whereDate('paid_on', '<=', $today->toDateString())
-            ->get(['paid_on', 'type', 'amount'])
-            ->groupBy(fn ($p) => CarbonImmutable::parse($p->paid_on)->toDateString());
-
-        $rows = [];
-
-        for ($i = 0; $i < 14; $i++) {
-            $day = $from->addDays($i);
-            $key = $day->toDateString();
-            $paid = $payments->get($key);
-
-            $rows[] = [
-                'date' => $key,
-                'label' => $day->format('d/m'),
-                'bookings' => (int) ($bookings->get($key)->c ?? 0),
-                'value' => round((float) ($bookings->get($key)->v ?? 0), 2),
-                'collected' => $paid ? round(
-                    (float) $paid->whereIn('type', ['deposit', 'payment'])->sum('amount')
-                    - (float) $paid->where('type', 'refund')->sum('amount'),
-                    2,
-                ) : 0.0,
-            ];
-        }
-
-        return $rows;
+        return [
+            'total' => $total,
+            'paid' => $paid,
+            'remaining' => round($total - $paid, 2),
+            'finished' => $sum($scope()->blocking()->whereDate('booking_date', '<', $today->toDateString()), 'total_amount'),
+            'upcoming' => $sum($scope()->blocking()->whereDate('booking_date', '>=', $today->toDateString()), 'total_amount'),
+            'kept_from_cancelled' => $sum($scope()->where('status', 'cancelled'), 'paid_amount'),
+        ];
     }
 
     /**
-     * ما دخل الصندوق اليوم من دفعات الحجوزات — والاسترداد يُطرح لأنه خروج.
+     * This week's bookings per day, Saturday first.
+     *
+     * @return list<array{label: string, date: string, value: int}>
      */
-    private function collectedToday($user, CarbonImmutable $today): float
+    private function weekly(callable $scope, CarbonImmutable $today): array
     {
-        $payments = BookingPayment::query()
-            ->whereHas('booking', fn ($q) => $q->visibleTo($user))
-            ->whereDate('paid_on', $today->toDateString())
-            ->get(['type', 'amount']);
+        $start = $today->startOfWeek(CarbonImmutable::SATURDAY);
+        $names = ['السبت', 'الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
 
-        return round(
-            (float) $payments->whereIn('type', ['deposit', 'payment'])->sum('amount')
-            - (float) $payments->where('type', 'refund')->sum('amount'),
-            2,
-        );
+        // Grouped in PHP: whereDate keeps dates stored with a time, and stays portable.
+        $counts = $scope()->blocking()
+            ->whereDate('booking_date', '>=', $start->toDateString())
+            ->whereDate('booking_date', '<=', $start->addDays(6)->toDateString())
+            ->get(['booking_date'])
+            ->countBy(fn (Booking $b) => $b->booking_date->toDateString());
+
+        return collect(range(0, 6))->map(fn (int $i) => [
+            'label' => $names[$i],
+            'date' => $start->addDays($i)->toDateString(),
+            'value' => (int) ($counts[$start->addDays($i)->toDateString()] ?? 0),
+        ])->all();
+    }
+
+    /**
+     * Twelve months of this year: money collected, or bookings for a role kept from totals.
+     *
+     * @return array{metric: string, rows: list<array{label: string, value: float}>}
+     */
+    private function monthly(callable $scope, CarbonImmutable $today, bool $money): array
+    {
+        $months = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+        $from = $today->startOfYear()->toDateString();
+        $to = $today->endOfYear()->toDateString();
+
+        if ($money) {
+            // Cash in by payment date; a refund goes out, the security deposit is not revenue.
+            $byMonth = BookingPayment::query()
+                ->whereIn('booking_id', $scope()->select('id'))
+                ->whereIn('type', ['deposit', 'payment', 'refund'])
+                ->whereDate('paid_on', '>=', $from)
+                ->whereDate('paid_on', '<=', $to)
+                ->get(['paid_on', 'type', 'amount'])
+                ->groupBy(fn (BookingPayment $p) => $p->paid_on->month)
+                ->map(fn ($rows) => $rows->sum(fn (BookingPayment $p) => $p->signedAmount()));
+        } else {
+            $byMonth = $scope()->blocking()
+                ->whereDate('booking_date', '>=', $from)
+                ->whereDate('booking_date', '<=', $to)
+                ->get(['booking_date'])
+                ->countBy(fn (Booking $b) => $b->booking_date->month);
+        }
+
+        return [
+            'metric' => $money ? 'collected' : 'bookings',
+            'rows' => collect($months)->map(fn (string $name, int $i) => [
+                'label' => $name,
+                'value' => round((float) ($byMonth[$i + 1] ?? 0), 2),
+            ])->all(),
+        ];
+    }
+
+    /**
+     * Booking share: per hall, or per event type once a single hall is picked.
+     *
+     * @return array{by: string, segments: list<array{label: string, value: int, color: ?string}>}
+     */
+    private function split(callable $scope, $halls, ?int $hallId): array
+    {
+        if ($hallId === null) {
+            $counts = $scope()->blocking()->groupBy('unit_id')->selectRaw('unit_id, COUNT(*) AS c')->pluck('c', 'unit_id');
+
+            return [
+                'by' => 'hall',
+                'segments' => $halls->map(fn (Unit $u) => [
+                    'label' => $u->name,
+                    'value' => (int) ($counts[$u->id] ?? 0),
+                    'color' => null,
+                ])->values()->all(),
+            ];
+        }
+
+        return [
+            'by' => 'event_type',
+            'segments' => $scope()->blocking()
+                ->with('eventType:id,name,color')
+                ->get(['id', 'event_type_id'])
+                ->groupBy('event_type_id')
+                ->map(fn ($rows) => [
+                    'label' => $rows->first()->eventType?->name ?? 'بلا نوع مناسبة',
+                    'value' => $rows->count(),
+                    'color' => $rows->first()->eventType?->color,
+                ])
+                ->sortByDesc('value')
+                ->values()
+                ->all(),
+        ];
     }
 
     /**
@@ -220,35 +278,14 @@ class DashboardController extends Controller
         ];
     }
 
-    private function occupancy($user, CarbonImmutable $monthStart): float
-    {
-        $units = Unit::visibleTo($user)->where('is_active', true)->count();
-        $days = $monthStart->daysInMonth;
-
-        if ($units === 0 || $days === 0) {
-            return 0.0;
-        }
-
-        // عدّ أزواج (وحدة، يوم) الفريدة بالتجميع — بديل محمول عن
-        // COUNT(DISTINCT CONCAT(...)) التي لا تعمل على SQLite.
-        $booked = Booking::visibleTo($user)->blocking()
-            ->whereBetween('booking_date', [$monthStart->toDateString(), $monthStart->endOfMonth()->toDateString()])
-            ->groupBy('unit_id', 'booking_date')
-            ->select('unit_id', 'booking_date')
-            ->get()
-            ->count();
-
-        return round($booked / ($units * $days) * 100, 1);
-    }
-
     /**
      * حجوزات اليوم مرتّبة بوقت البداية — أول ما يحتاجه موظف الاستقبال.
      *
      * @return list<array<string, mixed>>
      */
-    private function todaySchedule($user, CarbonImmutable $today): array
+    private function todaySchedule(callable $scope): array
     {
-        return Booking::visibleTo($user)->blocking()
+        return $scope()->blocking()
             ->with(['unit:id,name', 'client:id,name,mobile', 'sections:id,name'])
             ->today()
             ->orderBy('starts_at')
