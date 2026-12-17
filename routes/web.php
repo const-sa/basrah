@@ -30,6 +30,8 @@ use App\Http\Controllers\Admin\HallBookingsController;
 use App\Http\Controllers\Admin\HallCalendarController;
 use App\Http\Controllers\Admin\HallContractTemplateController;
 use App\Http\Controllers\Admin\HallMonthCalendarController;
+use App\Http\Controllers\Admin\HelpBotPageController;
+use App\Http\Controllers\API\HelpBotController;
 use App\Http\Controllers\Admin\HrController;
 use App\Http\Controllers\Admin\ItemGroupsController;
 use App\Http\Controllers\Admin\ItemsController;
@@ -90,6 +92,24 @@ Route::prefix('admin')->middleware(['auth', 'verified'])->group(function () {
     Route::get('/', [DashboardController::class, 'index'])->name('dashboard');
 
     Route::get('api/search', [SearchController::class, 'index'])->name('api.search');
+
+    Route::prefix('help-bot/api')->middleware('throttle:120,1')->controller(HelpBotController::class)->group(function () {
+        Route::get('welcome', 'welcome')->name('help-bot.welcome');
+        Route::get('typeahead', 'typeahead')->name('help-bot.typeahead');
+        Route::get('browse', 'browse')->name('help-bot.browse');
+        Route::post('ask', 'ask')->name('help-bot.ask');
+        Route::post('feedback/{log}', 'feedback')->whereNumber('log')->name('help-bot.feedback');
+    });
+
+    Route::prefix('help-bot')->middleware('perm:settings.edit')->controller(HelpBotPageController::class)->group(function () {
+        Route::get('/', 'index')->name('help-bot.index');
+        Route::get('topics', 'topics')->name('help-bot.topics');
+        Route::post('preview', 'preview')->name('help-bot.preview');
+        Route::post('aliases', 'storeAlias')->name('help-bot.aliases.store');
+        Route::delete('aliases/{alias}', 'destroyAlias')->name('help-bot.aliases.destroy');
+        Route::post('questions/{question}/ignore', 'ignore')->name('help-bot.questions.ignore');
+        Route::post('rebuild', 'rebuild')->name('help-bot.rebuild');
+    });
 
     // مركز التقارير — تقارير الحجوزات والمالية والموظفين (§12)
     Route::get('reports', [ReportsController::class, 'index'])->middleware('perm:reports.view')->name('reports.index');

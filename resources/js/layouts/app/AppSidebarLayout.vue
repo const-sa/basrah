@@ -4,6 +4,7 @@ import AppShell from '@/components/AppShell.vue';
 import AppSidebar from '@/components/AppSidebar.vue';
 import AppSidebarHeader from '@/components/AppSidebarHeader.vue';
 import FlashToast from '@/components/FlashToast.vue';
+import HelpBot from '@/components/help-bot/HelpBot.vue';
 import PrintAfterSave from '@/components/PrintAfterSave.vue';
 import type { BreadcrumbItemType, SharedData } from '@/types';
 import { usePage } from '@inertiajs/vue3';
@@ -39,5 +40,6 @@ const version = computed(() => page.props.version);
         </AppContent>
         <FlashToast />
         <PrintAfterSave />
+        <HelpBot area="admin" />
     </AppShell>
 </template>

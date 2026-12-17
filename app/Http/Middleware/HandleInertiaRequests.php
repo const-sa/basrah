@@ -97,6 +97,7 @@ class HandleInertiaRequests extends Middleware
                 // «حفظ وطباعة»: ورقة المستند المحفوظ للتو تُطبع دون مغادرة الشاشة.
                 'print' => fn () => $request->session()->get('print'),
             ],
+            'routeName' => fn () => $request->route()?->getName(),
             'notificationsUnread' => fn () => NotificationsController::unreadCount($request->user()),
         ]);
     }
